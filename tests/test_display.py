@@ -148,6 +148,45 @@ int main(void)
 
 @unittest.skipUnless(shutil.which('cc'), 'A host C compiler is required')
 class DisplayRecovery(unittest.TestCase):
+    def test_rk3528_disables_axi_pre_gating_without_changing_other_soc_masks(self):
+        harness = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define BIT(bit) (1U << (bit))
+#define RK3568_SYS_AUTO_GATING_CTRL 0x008
+#define RK3568_SYS_AUTO_GATING_CTRL__AUTO_GATING_EN BIT(31)
+#define VOP_VERSION_RK3528 3528
+struct vop2 { int version; void *map; };
+static u32 mask_written;
+static int register_error;
+static int regmap_clear_bits(void *map, int reg, u32 mask)
+{
+    assert(map && reg == RK3568_SYS_AUTO_GATING_CTRL);
+    mask_written = mask;
+    return register_error;
+}
+'''
+        harness += next(line for line in additions().splitlines()
+                        if line.startswith('#define RK3528_SYS_AUTO_GATING_CTRL__')) + '\n'
+        harness += added_function('vop2_disable_auto_gating')
+        harness += r'''
+int main(void)
+{
+    struct vop2 vop = { .version = VOP_VERSION_RK3528, .map = &vop };
+    assert(vop2_disable_auto_gating(&vop) == 0);
+    assert(mask_written == (BIT(31) | BIT(7)));
+    vop.version = 3568;
+    assert(vop2_disable_auto_gating(&vop) == 0);
+    assert(mask_written == BIT(31));
+    register_error = -EIO;
+    assert(vop2_disable_auto_gating(&vop) == -EIO);
+    return 0;
+}
+'''
+        compile_and_run(harness)
+
     def test_failed_port_completes_events_without_waiting_for_vblank(self):
         harness = r'''
 #include <assert.h>

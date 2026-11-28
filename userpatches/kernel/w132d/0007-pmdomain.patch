@@ -1,0 +1,51 @@
+Subject: [PATCH] pmdomain: rockchip: keep the W132D VO domain active
+
+The RK3528 USB2 PHY can defer while its GPIO-controlled supply is
+being registered. Idling VO in that window can trigger an external
+abort on W132D. Keep only this board's VO domain active, leaving the
+USB PHY and all other power domains enabled with their normal policy.
+
+Also release only clocks the probe actually acquired, following
+upstream c671660ea0af. A deferred clock is an error pointer and must
+not be passed to clk_put().
+
+Link: https://lore.kernel.org/linux-rockchip/DN1SU0VCVFX6.IMNIIA3I6N4E@bootlin.com/
+Link: https://lore.kernel.org/linux-arm-kernel/20261105001257.1368266-2-me@ziyao.cc/
+
+diff --git a/drivers/pmdomain/rockchip/pm-domains.c b/drivers/pmdomain/rockchip/pm-domains.c
+--- a/drivers/pmdomain/rockchip/pm-domains.c
++++ b/drivers/pmdomain/rockchip/pm-domains.c
+@@ -919,19 +919,29 @@ static int rockchip_pm_add_one_domain(struct rockchip_pmu *pmu,
+ 	pd->genpd.attach_dev = rockchip_pd_attach_dev;
+ 	pd->genpd.detach_dev = rockchip_pd_detach_dev;
+ 	pd->genpd.flags = GENPD_FLAG_PM_CLK | GENPD_FLAG_NO_STAY_ON;
++	if (id == RK3528_PD_VO &&
++	    of_device_is_compatible(pmu->dev->of_node, "rockchip,rk3528-power-controller") &&
++	    of_machine_is_compatible("zte,w132d")) {
++		error = rockchip_pd_power(pd, true);
++		if (error)
++			goto err_unprepare_clocks;
++		pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
++	}
+ 	if (pd_info->active_wakeup)
+ 		pd->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
+-	pm_genpd_init(&pd->genpd, NULL,
+-		      !rockchip_pmu_domain_is_on(pd) ||
+-		      (pd->info->mem_status_mask && !rockchip_pmu_domain_is_mem_on(pd)));
++	error = pm_genpd_init(&pd->genpd, NULL,
++			      !rockchip_pmu_domain_is_on(pd) ||
++			      (pd->info->mem_status_mask && !rockchip_pmu_domain_is_mem_on(pd)));
++	if (error)
++		goto err_unprepare_clocks;
+ 
+ 	pmu->genpd_data.domains[id] = &pd->genpd;
+ 	return 0;
+ 
+ err_unprepare_clocks:
+ 	clk_bulk_unprepare(pd->num_clks, pd->clks);
+ err_put_clocks:
+-	clk_bulk_put(pd->num_clks, pd->clks);
++	clk_bulk_put(i, pd->clks);
+ 	return error;
+ }
+ 

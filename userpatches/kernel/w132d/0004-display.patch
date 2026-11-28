@@ -5,9 +5,10 @@ Locally maintained for the native Linux stable tree.
 Original changes by wenziwanka <tech@wenziwanka.com>.
 
 Include common PC pixel clocks, the complete RK3528 PHY tuning table,
-explicit Esmart line-buffer allocation and clock error handling. Reject
-RGB modes beyond the sink TMDS limit or without required SCDC support.
-YCbCr 4:2:0 and deep-color negotiation remain unsupported.
+explicit Esmart line-buffer allocation and clock error handling. Disable
+RK3528 AXI pre-gating as in the Rockchip BSP, where it can stall scanout.
+Reject RGB modes beyond the sink TMDS limit or without required SCDC
+support. YCbCr 4:2:0 and deep-color negotiation remain unsupported.
 
 --- a/drivers/phy/rockchip/phy-rockchip-inno-hdmi.c
 +++ b/drivers/phy/rockchip/phy-rockchip-inno-hdmi.c
@@ -580,7 +581,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  #define RK3568_DSP_IF_POL__RGB_LVDS_PIN_POL		GENMASK(3, 0)
  
  #define RK3588_DSP_IF_POL__DP1_PIN_POL			GENMASK(14, 12)
-@@ -773,6 +781,11 @@
+@@ -773,6 +781,12 @@
  
  #define POLFLAG_DCLK_INV	BIT(3)
  
@@ -588,6 +589,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
 +#define RK3528_OVL_SYS_PORT_SEL_IMD__CLUSTER0		GENMASK(1, 0)
 +#define RK3528_OVL_SYS_CLUSTER0_CTRL__DLY_NUM		GENMASK(15, 0)
 +#define RK3528_OVL_SYS_ESMART0_CTRL__DLY_NUM		GENMASK(7, 0)
++#define RK3528_SYS_AUTO_GATING_CTRL__ACLK_PRE_AUTO_GATING_EN	BIT(7)
 +
  #define RK3576_OVL_CTRL__YUV_MODE			BIT(0)
  #define RK3576_OVL_BG_MIX_CTRL__BG_DLY			GENMASK(31, 24)
@@ -595,16 +597,26 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
 
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
-@@ -788,7 +788,7 @@
+@@ -788,7 +788,17 @@
  	vop2_writel(vop2, RK3588_SYS_PD_CTRL, pd);
  }
  
 -static void vop2_enable(struct vop2 *vop2)
++static int vop2_disable_auto_gating(struct vop2 *vop2)
++{
++	u32 mask = RK3568_SYS_AUTO_GATING_CTRL__AUTO_GATING_EN;
++
++	if (vop2->version == VOP_VERSION_RK3528)
++		mask |= RK3528_SYS_AUTO_GATING_CTRL__ACLK_PRE_AUTO_GATING_EN;
++
++	return regmap_clear_bits(vop2->map, RK3568_SYS_AUTO_GATING_CTRL, mask);
++}
++
 +static int vop2_enable(struct vop2 *vop2)
  {
  	int ret;
  	u32 version;
-@@ -796,25 +796,24 @@
+@@ -796,25 +806,24 @@
  	ret = pm_runtime_resume_and_get(vop2->dev);
  	if (ret < 0) {
  		drm_err(vop2->drm, "failed to get pm runtime: %d\n", ret);
@@ -636,7 +648,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  	}
  
  	/*
-@@ -826,6 +825,16 @@
+@@ -826,6 +835,16 @@
  
  	if (vop2->version == VOP_VERSION_RK3588)
  		rk3588_vop2_power_domain_enable_all(vop2);
@@ -653,7 +665,19 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  
  	if (vop2->version <= VOP_VERSION_RK3588) {
  		vop2->old_layer_sel = vop2_readl(vop2, RK3568_OVL_LAYER_SEL);
-@@ -849,19 +858,72 @@
+@@ -840,8 +859,9 @@
+ 	 * Disable auto gating, this is a workaround to
+ 	 * avoid display image shift when a window enabled.
+ 	 */
+-	regmap_clear_bits(vop2->map, RK3568_SYS_AUTO_GATING_CTRL,
+-			  RK3568_SYS_AUTO_GATING_CTRL__AUTO_GATING_EN);
++	ret = vop2_disable_auto_gating(vop2);
++	if (ret)
++		goto err_dma;
+ 
+ 	vop2_writel(vop2, RK3568_SYS0_INT_CLR,
+ 		    VOP2_INT_BUS_ERRPR << 16 | VOP2_INT_BUS_ERRPR);
+@@ -849,19 +869,72 @@
  		    VOP2_INT_BUS_ERRPR << 16 | VOP2_INT_BUS_ERRPR);
  	vop2_writel(vop2, RK3568_SYS1_INT_EN,
  		    VOP2_INT_BUS_ERRPR << 16 | VOP2_INT_BUS_ERRPR);
@@ -735,7 +759,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  }
  
  static bool vop2_vp_dsp_lut_is_enabled(struct vop2_video_port *vp)
-@@ -935,10 +997,14 @@
+@@ -935,10 +1008,14 @@
  
  	vop2_lock(vop2);
  
@@ -750,7 +774,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  
  	/*
  	 * Vop standby will take effect at end of current frame,
-@@ -960,16 +1026,9 @@
+@@ -960,16 +1037,9 @@
  
  	vop2_crtc_disable_irq(vp, VP_INT_DSP_HOLD_VALID);
  
@@ -770,7 +794,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  	vop2_unlock(vop2);
  
  	if (crtc->state->event && !crtc->state->active) {
-@@ -1099,6 +1158,9 @@
+@@ -1099,6 +1169,9 @@
  	struct drm_plane_state *old_pstate = NULL;
  	struct vop2_win *win = to_vop2_win(plane);
  	struct vop2 *vop2 = win->vop2;
@@ -780,7 +804,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  
  	drm_dbg(vop2->drm, "%s disable\n", win->data->name);
  
-@@ -1200,6 +1262,9 @@
+@@ -1200,6 +1273,9 @@
  	if (WARN_ON(!crtc))
  		return;
  
@@ -790,7 +814,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  	if (!pstate->visible) {
  		vop2_plane_atomic_disable(plane, state);
  		return;
-@@ -1658,18 +1723,13 @@
+@@ -1658,18 +1734,13 @@
  
  	vop2_lock(vop2);
  
@@ -811,7 +835,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  
  	vcstate->yuv_overlay = is_yuv_output(vcstate->bus_format);
  
-@@ -1694,10 +1754,8 @@
+@@ -1694,10 +1765,8 @@
  		clock = vop2->ops->setup_intf_mux(vp, rkencoder->crtc_endpoint_id, polflags);
  	}
  
@@ -824,7 +848,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  
  	if (vcstate->output_mode == ROCKCHIP_OUT_MODE_AAAA &&
  	    !(vp_data->feature & VOP2_VP_FEATURE_OUTPUT_10BIT))
-@@ -1802,3 +1860,8 @@
+@@ -1802,3 +1871,8 @@
  
 -	clk_set_rate(vp->dclk, clock);
 +	ret = clk_set_rate(vp->dclk, clock);
@@ -834,7 +858,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
 +		goto err_standby;
 +	}
  
-@@ -1812,6 +1875,17 @@
+@@ -1812,6 +1886,17 @@
  
  	drm_crtc_vblank_on(crtc);
  
@@ -852,7 +876,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  	vop2_unlock(vop2);
  }
  
-@@ -1870,7 +1944,25 @@
+@@ -1870,7 +1955,25 @@
  	struct vop2_video_port *vp = to_vop2_video_port(crtc);
  	struct vop2 *vop2 = vp->vop2;
  
@@ -878,7 +902,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  }
  
  static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
-@@ -1880,6 +1972,11 @@
+@@ -1880,6 +1983,11 @@
  	struct vop2_video_port *vp = to_vop2_video_port(crtc);
  	struct vop2 *vop2 = vp->vop2;
  
@@ -890,7 +914,7 @@ YCbCr 4:2:0 and deep-color negotiation remain unsupported.
  	/* In case of modeset, gamma lut update already happened in atomic enable */
  	if (!drm_atomic_crtc_needs_modeset(crtc_state) && crtc_state->color_mgmt_changed)
  		vop2_crtc_atomic_try_set_gamma_locked(vop2, vp, crtc, crtc_state);
-@@ -1888,15 +1985,7 @@
+@@ -1888,15 +1996,7 @@
  
  	vop2_cfg_done(vp);
  

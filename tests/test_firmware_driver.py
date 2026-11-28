@@ -148,38 +148,40 @@ int main(void) {
 #include <string.h>
 #include <sys/types.h>
 #include <errno.h>
-#define KERNEL_VERSION(a,b,c) ((a)*10000+(b)*100+(c))
-#define LINUX_VERSION_CODE KERNEL_VERSION(7,2,10)
-#define IS_ERR(p) ((long)(p)<0)
-#define O_RDONLY 0
-struct file { int unused; };
-static struct file file;
-static int live,opens,fail_read;
+#define READING_FIRMWARE 5
+static int live, lookups, waits, missing, fail_read;
 static size_t file_size;
-static void ssleep(int n) { (void)n; }
-static struct file *filp_open(const char *p,int flags,int mode) {
-    (void)p;(void)flags;(void)mode;opens++;return &file;
-}
-static void fput(struct file *f) { assert(f==&file);opens--; }
+static void ssleep(int seconds) { assert(seconds==1);waits++; }
 static void *vmalloc(size_t n) { live++;return malloc(n); }
 static void vfree(void *p) { live--;free(p); }
-static ssize_t kernel_read(struct file *f,char *buf,size_t n,loff_t *offset) {
-    (void)f;if(fail_read && *offset>=2) return -EIO;
-    if((size_t)*offset>=file_size) return 0;
-    if(n>2) n=2;
-    if(n>file_size-*offset) n=file_size-*offset;
-    memset(buf,0x55,n);*offset+=n;return n;
+static ssize_t kernel_read_file_from_path_initns(const char *path, loff_t offset,
+        void **buffer, size_t capacity, size_t *total, int id) {
+    assert(!strcmp(path,"file") && id==READING_FIRMWARE);
+    assert(buffer && *buffer && total);
+    lookups++;
+    if(missing) { missing--;return -ENOENT; }
+    if(fail_read) return -EIO;
+    *total=file_size;
+    if((size_t)offset>=file_size) return 0;
+    size_t available=file_size-(size_t)offset;
+    if(capacity>available) capacity=available;
+    memset(*buffer,0x55,capacity);
+    return capacity;
 }
 '''
         code += function(SOURCE, 'load_firmware_data_path')
         code += r'''
 int main(void) {
     size_t size=0;file_size=5;
+    missing=1;
     char *p=load_firmware_data_path("file",0,8,&size);
-    assert(p && size==5 && !opens && live==1 && p[4]==0x55);vfree(p);
-    assert(!load_firmware_data_path("file",0,8,NULL) && !opens && !live);
-    fail_read=1;assert(!load_firmware_data_path("file",0,8,&size) && !opens && !live && !size);
-    fail_read=0;file_size=0;assert(!load_firmware_data_path("file",0,8,&size) && !live && !opens);
+    assert(p && size==5 && live==1 && p[4]==0x55 && lookups==2 && waits==1);vfree(p);
+    p=load_firmware_data_path("file",2,3,NULL);
+    assert(p && p[2]==0x55 && live==1);vfree(p);
+    assert(!load_firmware_data_path("file",0,8,NULL) && !live);
+    fail_read=1;assert(!load_firmware_data_path("file",0,8,&size) && !live && !size && waits==1);
+    fail_read=0;file_size=0;assert(!load_firmware_data_path("file",0,8,&size) && !live && !size);
+    missing=2;assert(!load_firmware_data_path("file",0,8,&size) && !live && !size && waits==2);
     return 0;
 }
 '''

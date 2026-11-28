@@ -17,6 +17,7 @@
 #include <linux/firmware.h>
 #include <linux/file.h>
 #include <linux/kernel.h>
+#include <linux/kernel_read_file.h>
 #include <linux/module.h>
 #include <linux/mfd/syscon.h>
 #include <linux/version.h>
@@ -927,59 +928,35 @@ static const struct imageinfo *marlin_judge_images(const unsigned char *buffer)
 static char *load_firmware_data_path(const char *path, loff_t offset,
 	unsigned long int imag_size, size_t *loaded_size)
 {
+	size_t file_size;
 	ssize_t read_len;
-	size_t remaining = imag_size;
-	char *data;
-	struct file *file;
+	void *data;
 
 	if (loaded_size)
 		*loaded_size = 0;
 	if (!imag_size || offset < 0)
 		return NULL;
 
-	file = filp_open(path, O_RDONLY, 0);
-	if (IS_ERR(file)) {
-		ssleep(1);
-		file = filp_open(path, O_RDONLY, 0);
-	}
-	if (IS_ERR(file))
-		return NULL;
-
 	data = vmalloc(imag_size);
-	if (!data) {
-		fput(file);
+	if (!data)
 		return NULL;
-	}
 
-	while (remaining) {
-#if KERNEL_VERSION(4, 14, 0) <= LINUX_VERSION_CODE
-		read_len = kernel_read(file, data + imag_size - remaining,
-				       remaining, &offset);
-#else
-		read_len = kernel_read(file, offset,
-				       data + imag_size - remaining, remaining);
-		if (read_len > 0)
-			offset += read_len;
-#endif
-		if (read_len < 0)
-			goto fail;
-		if (!read_len)
-			break;
-		remaining -= read_len;
+	read_len = kernel_read_file_from_path_initns(path, offset, &data,
+						    imag_size, &file_size,
+						    READING_FIRMWARE);
+	if (read_len == -ENOENT) {
+		ssleep(1);
+		read_len = kernel_read_file_from_path_initns(path, offset, &data,
+							    imag_size, &file_size,
+							    READING_FIRMWARE);
 	}
-	fput(file);
-	if (remaining == imag_size || (remaining && !loaded_size)) {
+	if (read_len <= 0 || (!loaded_size && read_len != imag_size)) {
 		vfree(data);
 		return NULL;
 	}
 	if (loaded_size)
-		*loaded_size = imag_size - remaining;
+		*loaded_size = read_len;
 	return data;
-
-fail:
-	fput(file);
-	vfree(data);
-	return NULL;
 }
 
 static int sprdwcn_bus_direct_write_dispack(unsigned int addr, const void *buf,
