@@ -1,0 +1,229 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Route the most recently started Bluetooth stream to the USB speaker."""
+
+import logging
+import re
+import signal
+import subprocess
+
+import dbus
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+BLUEALSA = "org.bluealsa"
+BLUEZ = "org.bluez"
+PCM = "org.bluealsa.PCM1"
+PLAYER = "org.bluez.MediaPlayer1"
+ADAPTER = "org.bluez.Adapter1"
+DEVICE = "org.bluez.Device1"
+A2DP_SOURCE = "0000110a-0000-1000-8000-00805f9b34fb"
+A2DP_SINK = "0000110b-0000-1000-8000-00805f9b34fb"
+MANAGER = "org.freedesktop.DBus.ObjectManager"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+DEVICE_ADDRESS = re.compile(r"dev_((?:[0-9A-F]{2}_){5}[0-9A-F]{2})$")
+
+
+class PlaybackSwitch:
+    def __init__(self, bus):
+        self.bus = bus
+        self.streams = {}
+        self.players = {}
+        self.selected = None
+        self.process = None
+
+    def monitor(self):
+        for service, interface in ((BLUEALSA, PCM), (BLUEZ, PLAYER)):
+            self.bus.add_signal_receiver(
+                self.properties_changed, "PropertiesChanged", PROPERTIES,
+                bus_name=service, arg0=interface, path_keyword="path",
+            )
+            for name, handler in (
+                ("InterfacesAdded", self.interfaces_added),
+                ("InterfacesRemoved", self.interfaces_removed),
+            ):
+                self.bus.add_signal_receiver(handler, name, MANAGER, bus_name=service)
+            self.bus.add_signal_receiver(
+                self.daemon_changed, "NameOwnerChanged", "org.freedesktop.DBus",
+                bus_name="org.freedesktop.DBus", arg0=service,
+            )
+        self.load_objects(BLUEZ)
+        self.load_objects(BLUEALSA)
+        GLib.timeout_add_seconds(1, self.ensure_player)
+        GLib.timeout_add_seconds(2, self.reconnect_sources, GLib.get_monotonic_time() + 30_000_000)
+
+    def managed_objects(self, service):
+        path = "/org/bluealsa" if service == BLUEALSA else "/"
+        try:
+            manager = dbus.Interface(self.bus.get_object(service, path, introspect=False), MANAGER)
+            return manager.GetManagedObjects(timeout=2)
+        except dbus.DBusException as error:
+            logging.warning("Could not read %s objects: %s", service, error)
+            return {}
+
+    def load_objects(self, service):
+        interface = PCM if service == BLUEALSA else PLAYER
+        for object_path, interfaces in self.managed_objects(service).items():
+            if interface in interfaces:
+                self.interfaces_added(object_path, {interface: interfaces[interface]}, initial=True)
+        if service == BLUEALSA:
+            self.select_active()
+
+    def reconnect_sources(self, deadline):
+        objects = self.managed_objects(BLUEZ)
+        adapters = {path for path, interfaces in objects.items()
+                    if (adapter := interfaces.get(ADAPTER)) and adapter.get("Powered")
+                    and A2DP_SINK in adapter.get("UUIDs", ())}
+        if not adapters:
+            return GLib.get_monotonic_time() < deadline
+
+        connected = {device for device, _ in self.streams.values()}
+        sources = [path for path, interfaces in objects.items()
+                   if (device := interfaces.get(DEVICE)) and device.get("Adapter") in adapters
+                   and device.get("Bonded") and device.get("Trusted") and not device.get("Blocked")
+                   and A2DP_SOURCE in device.get("UUIDs", ()) and path not in connected]
+        self.connect_source(iter(sources))
+        return GLib.SOURCE_REMOVE
+
+    def connect_source(self, sources):
+        path = next(sources, None)
+        if path is None:
+            return
+
+        def completed(error=None):
+            if error is None:
+                logging.info("Reconnected A2DP audio source %s", path)
+            else:
+                logging.info("Could not reconnect A2DP audio source %s: %s", path, error)
+            self.connect_source(sources)
+
+        try:
+            device = dbus.Interface(self.bus.get_object(BLUEZ, path, introspect=False), DEVICE)
+            device.ConnectProfile(A2DP_SOURCE, reply_handler=completed, error_handler=completed, timeout=12)
+        except dbus.DBusException as error:
+            completed(error)
+
+    def interfaces_added(self, path, interfaces, initial=False):
+        if PCM in interfaces:
+            properties = interfaces[PCM]
+            device = str(properties.get("Device", ""))
+            if (properties.get("Transport") == "A2DP-sink"
+                    and properties.get("Mode") == "source" and DEVICE_ADDRESS.search(device)):
+                running = bool(properties.get("Running", False))
+                self.streams[path] = (device, running)
+                if running and not initial:
+                    self.select(device, pause_previous=True)
+        if PLAYER in interfaces:
+            properties = interfaces[PLAYER]
+            device = str(properties.get("Device", str(path).rsplit("/", 1)[0]))
+            self.update_status(path, device, properties.get("Status"), initial)
+
+    def interfaces_removed(self, path, interfaces):
+        if PLAYER in interfaces:
+            self.players.pop(path, None)
+        if PCM in interfaces and path in self.streams:
+            device, _ = self.streams.pop(path)
+            if self.selected == device and not any(peer == device for peer, _ in self.streams.values()):
+                self.select_active()
+
+    def properties_changed(self, interface, properties, invalidated, path):
+        if interface == PCM and path in self.streams and "Running" in properties:
+            device, was_running = self.streams[path]
+            running = bool(properties["Running"])
+            self.streams[path] = (device, running)
+            if running and not was_running:
+                self.select(device, pause_previous=True)
+        if interface == PLAYER and "Status" in properties:
+            device = str(properties.get("Device", str(path).rsplit("/", 1)[0]))
+            self.update_status(path, device, properties["Status"])
+
+    def update_status(self, path, device, status, initial=False):
+        previous = self.players.get(path)
+        self.players[path] = (device, status)
+        if (not initial and status == "playing" and previous != (device, status)
+                and any(peer == device and running for peer, running in self.streams.values())):
+            self.select(device, pause_previous=True)
+
+    def daemon_changed(self, service, old_owner, new_owner):
+        if service == BLUEALSA:
+            self.streams.clear()
+            self.select(None)
+        else:
+            self.players.clear()
+        if new_owner:
+            self.load_objects(service)
+
+    def select_active(self):
+        playing = {device for device, status in self.players.values() if status == "playing"}
+        active = [device for device, running in self.streams.values() if running]
+        self.select(next((device for device in active if device in playing), next(iter(active), None)))
+
+    def select(self, device, pause_previous=False):
+        if self.selected == device:
+            return
+        previous = self.selected
+        self.selected = device
+        self.stop_player()
+        if device:
+            self.ensure_player()
+        if pause_previous and any(peer == previous and running
+                                  for peer, running in self.streams.values()):
+            self.pause(previous)
+
+    def pause(self, device):
+        path = next((path for path, (peer, status) in self.players.items()
+                     if peer == device and status == "playing"), None)
+        if path is None:
+            return
+        player = dbus.Interface(self.bus.get_object(BLUEZ, path, introspect=False), PLAYER)
+        player.Pause(
+            reply_handler=lambda: None,
+            error_handler=lambda error: logging.info("Could not pause %s: %s", device, error),
+            timeout=2,
+        )
+
+    def ensure_player(self):
+        if self.process is not None and self.process.poll() is not None:
+            logging.warning("Playback process exited with status %s", self.process.returncode)
+            self.process = None
+        if self.selected and self.process is None:
+            address = DEVICE_ADDRESS.search(self.selected)[1].replace("_", ":")
+            try:
+                self.process = subprocess.Popen([
+                    "/usr/bin/bluealsa-aplay", "--loglevel=warning",
+                    "--volume=software", "--pcm=plughw:CARD=Pebbles,DEV=0", address,
+                ])
+            except OSError as error:
+                logging.error("Could not start playback for %s: %s", address, error)
+            else:
+                logging.info("Routing %s to JBL Pebbles", address)
+        return GLib.SOURCE_CONTINUE
+
+    def stop_player(self):
+        process, self.process = self.process, None
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    DBusGMainLoop(set_as_default=True)
+    switch = PlaybackSwitch(dbus.SystemBus())
+    loop = GLib.MainLoop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
+    try:
+        switch.monitor()
+        loop.run()
+    finally:
+        switch.stop_player()
+
+
+if __name__ == "__main__":
+    main()
