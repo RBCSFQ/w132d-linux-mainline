@@ -198,6 +198,8 @@ jobs:
 
   publish:
     needs: [prepare, seal]
+    # Kernel builds skip flash-tools, which would trip the implicit success() check.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.seal.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     environment:

@@ -99,9 +99,10 @@ def build(directory, destination, lock, key, previous=None, previous_url=None):
             for release in history:
                 for item in release["packages"]:
                     p = work / item["path"]
-                    text = output(["dpkg-deb", "--field", p])
-                    paragraphs.append(text + f"\nFilename: {item['path']}\nSize: {item['size']}\nSHA256: {item['sha256']}\n")
-            data = ("\n".join(paragraphs) + "\n").encode()
+                    control = output(["dpkg-deb", "--field", p])
+                    paragraphs.append(f"{control}\nFilename: {item['path']}\n"
+                                      f"Size: {item['size']}\nSHA256: {item['sha256']}\n\n")
+            data = "".join(paragraphs).encode()
             (binary / "Packages").write_bytes(data)
             (binary / "Packages.gz").write_bytes(gzip.compress(data, mtime=0))
             indexes = [binary / "Packages", binary / "Packages.gz"]

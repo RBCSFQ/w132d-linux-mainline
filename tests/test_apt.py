@@ -81,6 +81,21 @@ class Apt(unittest.TestCase):
         text = output(['apt-cache', *self.options, 'policy', PACKAGES[0]])
         return next(line.split(': ', 1)[1] for line in text.splitlines() if 'Candidate: ' in line)
 
+    def test_apt_updates_when_experimental_is_empty(self):
+        stable = '20261015.1.1'
+        site = self.root / 'site'
+        state = repository.build(self.package_set(stable), site, lock(stable), self.key)
+        self.assertEqual(state['channels']['experimental'], [])
+        for name in ('w132d.sources', 'w132d-experimental.sources'):
+            source = self.apt / 'etc/apt/sources.list.d' / name
+            source.write_text(source.read_text().replace('https://zte-cloud-computer.github.io/w132d-linux-mainline',
+                                                        site.as_uri()).replace('/usr/share/keyrings/w132d-archive-keyring.gpg',
+                                                                              str(self.keyring)))
+
+        channel.switch(self.apt, 'experimental')
+        self.update()
+        self.assertEqual(self.candidate(), stable)
+
     def test_signed_repository_channels_and_external_kernel_isolation(self):
         stable = '20261015.1.1'
         experimental = '20261015.2.1~experimental'
