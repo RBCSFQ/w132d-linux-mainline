@@ -16,19 +16,27 @@ from w132dlib.common import ROOT, output, read_json, run
 
 
 class Upstreams(unittest.TestCase):
+    def test_armbian_patch_release_requires_forward_branch_history(self):
+        current = {'version': '27.8.3', 'branch': 'v27.08', 'commit': 'a' * 40}
+        candidate = dict(current, version='27.8.4', commit='b' * 40)
+        with patch.object(repository, 'api', return_value={'status': 'diverged'}) as compare:
+            with self.assertRaisesRegex(ValueError, 'did not advance'):
+                repository.check_upstream_progress('armbian', candidate, current)
+            compare.assert_called_once_with(f"{inputs.ARMBIAN_API}/compare/{current['commit']}...{candidate['commit']}")
+        with patch.object(repository, 'api', return_value={'status': 'ahead'}):
+            repository.check_upstream_progress('armbian', candidate, current)
+
     def test_uboot_tags_are_paginated_and_numeric(self):
         def api(url):
             if 'kernel.org' in url:
                 return {'releases': [{'moniker': 'stable', 'version': '7.2.10'}]}
-            if '/armbian/' in url:
-                return [{'tag_name': 'v26.5.1', 'draft': False, 'prerelease': False}]
             if url.endswith('page=1'):
                 return [{'name': f'v2027.01-rc{i}'} for i in range(100)]
             return [{'name': name} for name in ('v2026.07', 'v2026.10', 'v2026.10.1', 'c2027.01')]
 
         with patch.object(inputs, 'api', side_effect=api), \
                 patch.object(inputs, 'resolve_tag', return_value='b' * 40) as resolve:
-            selected = inputs.upstreams()
+            selected = inputs.kernel_and_uboot()
         self.assertEqual(selected['uboot'], {'tag': 'v2026.10.1', 'commit': 'b' * 40})
         resolve.assert_any_call('u-boot/u-boot', 'v2026.10.1')
 
@@ -36,12 +44,10 @@ class Upstreams(unittest.TestCase):
         def api(url):
             if 'kernel.org' in url:
                 return {'releases': [{'moniker': 'stable', 'version': '7.2.10'}]}
-            if '/armbian/' in url:
-                return [{'tag_name': 'v26.5.1', 'draft': False, 'prerelease': False}]
             return [{'name': 'v2027.01-rc1'}]
 
         with patch.object(inputs, 'api', side_effect=api), self.assertRaisesRegex(ValueError, 'No official U-Boot'):
-            inputs.upstreams()
+            inputs.kernel_and_uboot()
 
     def test_uboot_only_update_is_detected_and_recorded(self):
         from test_release import lock

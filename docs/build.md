@@ -26,6 +26,8 @@ tools/w132d fetch --latest --download
 
 默认生成 experimental 版本。`config/sources.json` 是显式快照，自动发布使用 `--latest` 跟踪三个上游的最新正式版。
 
+`tools/w132d fetch --latest --debian <代号>` 按指定 Debian 代号选用 Armbian 已正式支持的构建框架。`--follow-debian-stable` 从 Debian 的签名仓库元数据探测稳定版，并在 Armbian 提供对应正式镜像和支持分支后写入 `manifest.json`。这个选项需要 `gpgv` 和 `debian-archive-keyring`。
+
 ## 构建目标
 
 ```sh

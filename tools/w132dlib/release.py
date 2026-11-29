@@ -1,17 +1,28 @@
 # SPDX-License-Identifier: MIT
 """Seal artifacts, preserve immutable releases, then promote after APT deploys."""
 import configparser
-import os
-from pathlib import Path
 import shutil
-import subprocess
 import tarfile
 import tempfile
 import time
 import zipfile
+from pathlib import Path
 
-from .common import ROOT, PACKAGES, digest_tree, output, read_json, require, run, sha256, write_json
 from .build import checkout
+from .common import (
+    LEGACY_DEBIAN,
+    PACKAGES,
+    ROOT,
+    apt_suite,
+    debian_release,
+    digest_tree,
+    output,
+    read_json,
+    require,
+    run,
+    sha256,
+    write_json,
+)
 from .inputs import fetch, validate_lock
 
 
@@ -116,11 +127,13 @@ def flash_bundle(dest, lock, binaries):
 
 
 def notes(lock, full):
+    armbian = lock["armbian"]
+    framework = armbian.get("branch") or armbian["tag"]
     return (f"W132D {lock['version']} ({lock['channel']})\n\n"
             f"Linux: {lock['linux']['tag']} ({lock['linux']['commit']})\n"
-            f"Armbian: {lock['armbian']['tag']} ({lock['armbian']['commit']})\n"
+            f"Armbian build framework: {framework} ({armbian['commit']})\n"
             f"Project: {lock['project_commit']}\n\n"
-            + ("Debian trixie minimal image, kernel, DTB, headers, libc-dev, U-Boot and BSP.\n" if full
+            + (f"Debian {debian_release(lock)} minimal image, kernel, DTB, headers, libc-dev, U-Boot and BSP.\n" if full
                else "Experimental kernel, DTB, headers and libc-dev packages.\n")
             + "New images default to the stable APT channel. Experimental kernel updates require explicit opt-in.\n"
             "SHA256SUMS, manifest.json and corresponding sources accompany this release.\n"
@@ -192,6 +205,7 @@ def verify(directory):
     if candidate["full"]:
         report = read_json(dest / "image-verification.json")
         require(report["version"] == lock["version"] and
+                report.get("debian", LEGACY_DEBIAN) == debian_release(lock) and
                 report["sha256"] == candidate["files"]["w132d.img"]["sha256"] and
                 report["size"] == candidate["files"]["w132d.img"]["size"], "Image verification report mismatch")
     records = read_json(dest / "debs/packages.json")
@@ -223,7 +237,8 @@ def immutable(directory, repository):
     existing = next((r for r in json.loads(query.stdout) if r["tag_name"] == tag), None)
     if existing is None:
         run(["gh", "release", "create", tag, "--repo", repository, "--target", lock["project_commit"],
-             "--prerelease", "--latest=false", "--title", "W132D " + lock["version"], "--notes-file", dest / "release-notes.md"])
+             "--prerelease", "--latest=false", "--title", f"W132D {lock['version']} ({debian_release(lock)})",
+             "--notes-file", dest / "release-notes.md"])
     assets = json.loads(output(["gh", "release", "view", tag, "--repo", repository, "--json", "assets"]))["assets"]
     if existing is not None:
         require(existing["target_commitish"] == lock["project_commit"], "Release points to another project commit")
@@ -246,12 +261,14 @@ def immutable(directory, repository):
 
 
 def latest(directory, repository, attempts=12, delay=5):
-    from .repository import remote_state
+    from .repository import publishable, remote_state
     lock = verify(directory)
+    suite = apt_suite(debian_release(lock), lock["channel"])
     history = []
     for attempt in range(attempts):
         state = remote_state(lock["repository"], lock.get("initialize_repository", False))
-        history = state.get("channels", {}).get(lock["channel"], [])
+        require(publishable(lock, state), "This Debian candidate is restricted to validation builds")
+        history = state.get("channels", {}).get(suite, [])
         if history and history[0]["version"] == lock["version"]:
             break
         if history:
@@ -263,8 +280,10 @@ def latest(directory, repository, attempts=12, delay=5):
     require(history[0]["project_commit"] == lock["project_commit"], "Deployed project commit mismatch")
     tag = "v" + lock["version"].replace("~", "-")
     if lock["channel"] == "stable":
-        run(["gh", "release", "edit", tag, "--repo", repository, "--prerelease=false", "--latest"])
-        require(output(["gh", "api", f"repos/{repository}/releases/latest", "--jq", ".tag_name"]) == tag,
-                "GitHub Latest release points to another version")
+        primary = debian_release(lock) == state.get("primary_debian", LEGACY_DEBIAN)
+        run(["gh", "release", "edit", tag, "--repo", repository, "--prerelease=false", "--latest" if primary else "--latest=false"])
+        if primary:
+            require(output(["gh", "api", f"repos/{repository}/releases/latest", "--jq", ".tag_name"]) == tag,
+                    "GitHub Latest release points to another version")
     else:
         print("Experimental artifacts remain prereleases")

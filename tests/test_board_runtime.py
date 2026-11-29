@@ -162,6 +162,21 @@ class ImageChecks(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
+    def test_image_requires_locked_debian_codename_and_suites(self):
+        apt = self.root / 'etc/apt/sources.list.d'
+        apt.mkdir(parents=True)
+        (self.root / 'usr/lib').mkdir(parents=True)
+        (self.root / 'usr/lib/os-release').write_text('VERSION_CODENAME=forky\n')
+        (self.root / 'etc/os-release').symlink_to('/usr/lib/os-release')
+        (apt / 'debian.sources').write_text('Suites: forky forky-updates\n\nSuites: forky-security\n')
+        (apt / 'armbian.sources').write_text('Suites: forky\n')
+        images.check_debian_release(self.root, 'forky')
+        with self.assertRaisesRegex(ValueError, 'codename does not match'):
+            images.check_debian_release(self.root, 'trixie')
+        (apt / 'debian.sources').write_text('Suites: forky stable\n')
+        with self.assertRaisesRegex(ValueError, 'Debian APT sources do not match'):
+            images.check_debian_release(self.root, 'forky')
+
     def test_image_requires_active_stable_and_no_build_only_sources(self):
         shutil.copytree(ROOT / 'userpatches/overlay/bsp-cli/etc/apt', self.root / 'etc/apt')
         repository = read_json(ROOT / 'config/sources.json')['repository']

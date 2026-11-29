@@ -21,6 +21,9 @@ on:
         type: choice
         options: [experimental, stable]
         default: experimental
+      debian:
+        description: Debian codename, or upstream-stable to follow Debian stable
+        type: string
       initialize_repository:
         description: Allow missing Pages state for the first stable publication
         type: boolean
@@ -32,17 +35,26 @@ permissions:
 # Serialize detection and promotion too, so both upstream updates form one
 # candidate and no second deployment can race a successful Pages switch.
 concurrency:
-  group: w132d-${{ github.event_name == 'pull_request' && github.ref || 'publication' }}
+  group: >-
+    w132d-${{ github.event_name == 'pull_request' && github.ref ||
+      (inputs.debian == 'upstream-stable' || (github.event.schedule == '43 2 * * *' &&
+        vars.W132D_FOLLOW_DEBIAN_STABLE == 'true')) && 'debian-preview' || 'publication' }}
   cancel-in-progress: false
 
 jobs:
   prepare:
     runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+      contents: read
     outputs:
       changed: ${{ steps.lock.outputs.changed }}
       version: ${{ steps.lock.outputs.version }}
       commit: ${{ steps.lock.outputs.commit }}
       channel: ${{ steps.lock.outputs.channel }}
+      debian: ${{ steps.lock.outputs.debian }}
+      publishable: ${{ steps.lock.outputs.publishable }}
+      candidate: ${{ steps.lock.outputs.candidate }}
       target: ${{ steps.lock.outputs.target }}
     steps:
       - uses: actions/checkout@v7
@@ -53,10 +65,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
           CHANNEL: ${{ inputs.channel || 'experimental' }}
           TARGET: ${{ inputs.target || 'kernel' }}
           REF: ${{ github.ref }}
           INITIALIZE: ${{ inputs.initialize_repository || false }}
+          DEBIAN: ${{ inputs.debian }}
+          FOLLOW_DEBIAN: ${{ vars.W132D_FOLLOW_DEBIAN_STABLE }}
         run: |
           options=()
           if [[ "$INITIALIZE" == true ]]; then
@@ -66,6 +81,14 @@ jobs:
           if [[ "$EVENT" == schedule ]]; then
             CHANNEL=stable
             options+=(--detect)
+          fi
+          if [[ "$DEBIAN" == upstream-stable || ( "$SCHEDULE" == '43 2 * * *' && "$FOLLOW_DEBIAN" == true ) ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends debian-archive-keyring gpgv
+            options+=(--follow-debian-stable)
+            TARGET=image
+          elif [[ -n "$DEBIAN" ]]; then
+            options+=(--debian "$DEBIAN")
           fi
           if [[ "$CHANNEL" == stable ]]; then
             [[ "$REF" == refs/heads/main ]] || { echo 'Stable requires main'; exit 1; }
@@ -136,8 +159,8 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: cache/armbian/*/cache/ccache
-          key: ccache-${{ runner.arch }}-${{ needs.prepare.outputs.version }}
-          restore-keys: ccache-${{ runner.arch }}-
+          key: ccache-${{ runner.arch }}-${{ needs.prepare.outputs.debian }}-${{ needs.prepare.outputs.version }}
+          restore-keys: ccache-${{ runner.arch }}-${{ needs.prepare.outputs.debian }}-
       - name: Build locked packages or complete image
         env:
           TARGET: ${{ needs.prepare.outputs.target }}
@@ -192,7 +215,7 @@ jobs:
           tools/w132d release prepare --directory out/candidate
       - uses: actions/upload-artifact@v7
         with:
-          name: verified-candidate
+          name: ${{ needs.prepare.outputs.candidate }}
           path: out/candidate/
           compression-level: 0
           if-no-files-found: error
@@ -201,7 +224,7 @@ jobs:
   publish:
     needs: [prepare, seal]
     # Kernel builds skip flash-tools, which would trip the implicit success() check.
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.seal.result == 'success' }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.publishable == 'true' && needs.seal.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     environment:
@@ -219,7 +242,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: verified-candidate
+          name: ${{ needs.prepare.outputs.candidate }}
           path: out/candidate
       - name: Preserve immutable release assets
         env:
@@ -228,6 +251,7 @@ jobs:
         run: tools/w132d release immutable --directory out/candidate --repository "$REPOSITORY"
       - name: Sign retained APT distributions
         env:
+          GH_TOKEN: ${{ github.token }}
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
           APT_SIGNING_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
         run: |

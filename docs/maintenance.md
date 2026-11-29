@@ -19,7 +19,8 @@
 |---|---|
 | Pull request | 检查、编译内核包；不发布、不接触签名密钥 |
 | main 推送 | 发布 experimental 内核包 |
-| 每六小时及每日北京时间 10:43 | 检查上游和维护输入变化，有更新时构建完整 stable |
+| 每六小时 | 检查上游和维护输入变化，有更新时构建完整 stable |
+| 每日北京时间 10:43 | 开启 Debian 跟随时检查下一底座并构建候选，否则执行常规 stable 检查 |
 | 手动 `kernel` / `image` | 默认 experimental；选择 stable 时强制完整镜像 |
 | 手动 fnOS | 生成独立实验产物 |
 
@@ -27,7 +28,7 @@ stable 仅允许从 main 的锁定提交发布。发布任务串行执行，检�
 
 ## 来源与版本
 
-Linux 跟踪 kernel.org stable，允许跨内核系列；Armbian 跟踪正式 Release，排除 trunk 和预览版；U-Boot 跟踪官方镜像中最新的 `vYYYY.MM` 或维护标签，排除 RC、concept 和厂商标签。三者均解析到具体提交后写入构建清单，单独的 U-Boot 更新也会触发 stable 候选。
+Linux 跟踪 kernel.org stable，允许跨内核系列。Armbian 从官方下载索引选择该 Debian 代号的正式 minimal 镜像，再锁定相应稳定分支的具体提交。U-Boot 跟踪官方镜像中最新的 `vYYYY.MM` 或维护标签。三者均写入构建清单，单独的 U-Boot 更新也会触发 stable 候选。
 
 `config/sources.json` 保存手动构建使用的来源快照。固件、rkbin 和 libusb 的提交与摘要需由维护者更新。DDR 来源使用独立提交，不能假设它与其他 rkbin 组件位于同一提交。
 
@@ -66,6 +67,8 @@ Release 附件不可覆盖；重试只能复用内容一致的附件和锁定提
 
 完整发布提供刷写包、项目软件包、`SHA256SUMS`、构建清单、用户空间包列表和对应源码。检查报告随版本产物保存。
 
-Pages 提供 `dists/stable`、`dists/experimental` 及按内容摘要存储的 `pool/`，保留最近三个 stable、两个 experimental 包集合和切换需要的前一份 By-Hash 索引。部署上限为 900 MiB，超过时发布失败。完整镜像对应的刷写包、源码和历史版本保存在 Releases。
+Pages 为 Trixie 保留原有 `dists/stable`、`dists/experimental`。其他 Debian 版本使用带代号的通道，例如 `dists/forky-stable` 和 `dists/forky-experimental`。每个 Debian 版本各保留最近三个 stable、两个 experimental 包集合，以及前一份 By-Hash 索引。`pool/` 按内容摘要存储软件包，整个站点的部署上限为 900 MiB。完整镜像对应的刷写包、源码和历史版本保存在 Releases。
+
+在 Actions 手动运行时，将 `debian` 设为 `upstream-stable` 可试跑 Debian 稳定版检测。设置仓库变量 `W132D_FOLLOW_DEBIAN_STABLE=true` 后，每日任务会在新底座获得 Armbian 正式支持时生成带代号和输入摘要的 `verified-candidate`。每六小时的常规发布继续跟踪已选定的 Debian 代号。实机验证后，更新 `config/sources.json` 中的 `build.release` 和对应的 `armbian` 源码快照，新代号将进入常规构建和 Latest 发布流程。已发布的旧版本可以通过显式输入代号继续更新自己的 APT 通道，前提是上游仍提供可用的构建输入。
 
 本地构建与检查命令见[源码构建](build.md)。驱动或引导修改应完成内核或 U-Boot 编译；BSP 和布局修改应检查完整镜像；刷写工具应覆盖支持平台。硬件兼容范围集中维护在[硬件支持](hardware.md)。

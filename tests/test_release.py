@@ -18,7 +18,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from w132dlib import build, inputs, packages, repository, release, verification
+from w132dlib import build, cli, inputs, packages, repository, release, verification
 from w132dlib.common import ROOT, PACKAGES, digest_tree, output, read_json, run, sha256, write_json
 
 
@@ -50,6 +50,85 @@ def lock(version='20261015.100.1', channel='stable'):
 
 
 class Inputs(unittest.TestCase):
+    def test_follow_debian_stable_waits_for_supported_armbian_release(self):
+        commit = 'b' * 40
+        image = {'distro': 'forky', 'board_support': 'conf', 'armbian_version': '27.8.3',
+                 'variant': 'minimal', 'file_url': 'https://dl.armbian.com/board/Armbian_27.8.3.img.xz'}
+        nightly = dict(image, armbian_version='27.11.0-trunk.1')
+        urls = {
+            'https://github.armbian.com/armbian-images.json': {'assets': [image, nightly]},
+            inputs.ARMBIAN_API + '/git/matching-refs/heads/v': [
+                {'ref': 'refs/heads/v27.08', 'object': {'sha': commit}}],
+            f'{inputs.ARMBIAN_API}/contents/config/distributions/forky/support?ref={commit}': {'content': 'Y3NjCg=='},
+        }
+        with tempfile.TemporaryDirectory() as temp, patch.object(inputs, 'debian_stable', return_value='forky'), \
+                patch.object(inputs, 'api', side_effect=urls.__getitem__):
+            path = Path(temp) / 'lock.json'
+            current = inputs.create_lock(path, channel='stable', follow_debian=True)
+            self.assertEqual(current['build']['release'], 'trixie')
+            state = repository.next_state({}, dict(current, preview=False), [])
+            self.assertFalse(inputs.changed(current, state))
+
+            urls[f'{inputs.ARMBIAN_API}/contents/config/distributions/forky/support?ref={commit}']['content'] = 'c3VwcG9ydGVkCg=='
+            newer = inputs.create_lock(path, channel='stable', follow_debian=True)
+            self.assertEqual(newer['build']['release'], 'forky')
+            self.assertEqual(newer['primary_debian'], 'trixie')
+            self.assertEqual(newer['armbian']['branch'], 'v27.08')
+            self.assertEqual(newer['armbian']['version'], '27.8.3')
+            self.assertEqual(newer['armbian']['commit'], commit)
+            self.assertTrue(inputs.changed(newer, state))
+            inputs.validate_lock(newer)
+            with self.assertRaisesRegex(ValueError, 'restricted to validation'):
+                repository.next_state(state, newer, [])
+
+    def test_build_uses_locked_debian_and_stages_its_apt_suites(self):
+        with tempfile.TemporaryDirectory() as temp:
+            framework = Path(temp) / 'framework'
+            framework.mkdir()
+            framework_source = {'branch': 'v27.08', 'version': '27.8.3', 'commit': 'b' * 40}
+            with patch.object(inputs, 'armbian_for_debian', return_value=framework_source):
+                candidate = inputs.create_lock(Path(temp) / 'lock.json', debian='forky')
+            staging = build.stage(candidate, framework, {})
+            with patch.object(build, 'ROOT', Path(temp)), patch.object(build, 'fetch', return_value={}), \
+                    patch.object(build, 'stage', return_value=staging), \
+                    patch.object(build, 'checkout', return_value=framework), \
+                    patch.object(build, 'run') as compile_command, patch.object(packages, 'collect'):
+                build.build(candidate, framework=framework)
+            self.assertIn('RELEASE=forky', compile_command.call_args.args[0])
+            apt = framework / 'userpatches/overlay/bsp-cli/etc/apt'
+            self.assertIn('Suites: forky-stable', (apt / 'sources.list.d/w132d.sources').read_text())
+            self.assertIn('Suites: forky-experimental', (apt / 'sources.list.d/w132d-experimental.sources').read_text())
+            self.assertIn('a=forky-experimental', (apt / 'preferences.d/w132d-kernel').read_text())
+
+    def test_first_upstream_major_builds_once_as_a_candidate_before_publication(self):
+        candidate = lock()
+        candidate.update(build={'release': 'forky'}, primary_debian='trixie', preview=True)
+        with tempfile.TemporaryDirectory() as temp, patch.object(inputs, 'create_lock', return_value=candidate), \
+                patch.object(repository, 'remote_state') as remote_state, \
+                patch.dict(os.environ, GITHUB_REPOSITORY='owner/repo', GITHUB_REPOSITORY_ID='12'), \
+                patch.object(cli, 'api') as api:
+            path = Path(temp) / 'outputs'
+            args = ['fetch', '--follow-debian-stable', '--channel', 'stable', '--detect', '--outputs', str(path)]
+            api.return_value = {'artifacts': []}
+            cli.main(args)
+            first = dict(line.split('=', 1) for line in path.read_text().splitlines())
+            self.assertEqual((first['changed'], first['publishable']), ('true', 'false'))
+            self.assertTrue(first['candidate'].startswith('verified-candidate-forky-'))
+            self.assertIn('name=' + first['candidate'], api.call_args.args[0])
+
+            run = {'head_branch': 'main', 'head_sha': candidate['project_commit'], 'head_repository_id': 34}
+            api.return_value = {'artifacts': [{'name': first['candidate'], 'expired': False, 'workflow_run': run}]}
+            cli.main(args)
+            untrusted = dict(line.split('=', 1) for line in path.read_text().splitlines())
+            self.assertEqual(untrusted['changed'], 'true')
+
+            run['head_repository_id'] = 12
+            cli.main(args)
+            second = dict(line.split('=', 1) for line in path.read_text().splitlines())
+            self.assertEqual(second['candidate'], first['candidate'])
+            self.assertEqual((second['changed'], second['publishable']), ('false', 'false'))
+            remote_state.assert_not_called()
+
     def test_repeat_build_accepts_only_the_framework_customization_template(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -67,24 +146,15 @@ class Inputs(unittest.TestCase):
                 build.stage(candidate, root, {})
             self.assertIn('private', customize.read_text())
 
-    def test_official_armbian_excludes_trunk_drafts_and_preview(self):
-        releases = [{'tag_name': tag, 'draft': draft, 'prerelease': preview} for tag, draft, preview in
-                    [('v26.5.1', False, False), ('v26.8.0-trunk.99', False, False),
-                     ('v26.8.0', True, False), ('v26.9.0', False, True)]]
-        self.assertEqual([r['tag_name'] for r in inputs.official_armbian(releases)], ['v26.5.1'])
-
     def test_new_kernel_series_and_combined_updates(self):
         def api(url):
             if 'kernel.org' in url:
                 return {'releases': [{'moniker': 'stable', 'version': '7.3'}, {'moniker': 'stable', 'version': '7.2.12'},
                                      {'moniker': 'mainline', 'version': '7.4-rc1'}]}
-            if '/u-boot/' in url:
-                return [{'name': name} for name in ('v2026.07', 'v2026.10', 'v2027.01-rc1', 'c2027.01')]
-            return [{'tag_name': 'v26.8.1', 'draft': False, 'prerelease': False}]
+            return [{'name': name} for name in ('v2026.07', 'v2026.10', 'v2027.01-rc1', 'c2027.01')]
         with patch.object(inputs, 'api', side_effect=api), patch.object(inputs, 'resolve_tag', return_value='b' * 40):
-            result = inputs.upstreams()
+            result = inputs.kernel_and_uboot()
         self.assertEqual(result['linux']['tag'], 'v7.3')
-        self.assertEqual(result['armbian']['tag'], 'v26.8.1')
         self.assertEqual(result['uboot']['tag'], 'v2026.10')
 
     def test_no_change_skips_but_detection_errors_fail(self):

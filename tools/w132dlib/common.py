@@ -1,18 +1,38 @@
 # SPDX-License-Identifier: MIT
 """Deterministic input handling and checked subprocess helpers."""
+
 import hashlib
 import json
 import os
-from pathlib import Path
+import re
 import subprocess
 import urllib.request
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_DEBIAN = "trixie"
 PACKAGES = (
-    "linux-image-edge-rockchip64", "linux-dtb-edge-rockchip64",
-    "linux-headers-edge-rockchip64", "linux-libc-dev-edge-rockchip64",
-    "linux-u-boot-w132d-edge", "armbian-bsp-cli-w132d-edge",
+    "linux-image-edge-rockchip64",
+    "linux-dtb-edge-rockchip64",
+    "linux-headers-edge-rockchip64",
+    "linux-libc-dev-edge-rockchip64",
+    "linux-u-boot-w132d-edge",
+    "armbian-bsp-cli-w132d-edge",
 )
+
+
+def debian_release(lock):
+    release = lock.get("build", {}).get("release", LEGACY_DEBIAN)
+    require(
+        re.fullmatch(r"[a-z]+", release)
+        and release not in ("stable", "testing", "unstable", "oldstable", "sid"),
+        "Expected a Debian release codename",
+    )
+    return release
+
+
+def apt_suite(release, channel):
+    return channel if release == LEGACY_DEBIAN else f"{release}-{channel}"
 
 
 def run(args, **kwargs):
@@ -35,7 +55,11 @@ def digest_tree(path, exclude=()):
     """Include paths, executable bits, symlink targets and contents."""
     h = hashlib.sha256()
     for p in sorted(Path(path).rglob("*")):
-        if "__pycache__" in p.parts or p.name == ".DS_Store" or any(x in p.relative_to(path).parts for x in exclude):
+        if (
+            "__pycache__" in p.parts
+            or p.name == ".DS_Store"
+            or any(x in p.relative_to(path).parts for x in exclude)
+        ):
             continue
         if p.is_symlink():
             data = b"link:" + os.readlink(p).encode()
@@ -63,7 +87,9 @@ def request(url):
     headers = {"User-Agent": "W132D-release"}
     if url.startswith("https://api.github.com/") and os.environ.get("GH_TOKEN"):
         headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
-    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120)
+    return urllib.request.urlopen(
+        urllib.request.Request(url, headers=headers), timeout=120
+    )
 
 
 def api(url):
@@ -79,6 +105,7 @@ def download(url, dest, expected):
     tmp = p.with_suffix(p.suffix + ".part")
     with request(url) as source, tmp.open("wb") as target:
         import shutil
+
         shutil.copyfileobj(source, target)
     if sha256(tmp) != expected:
         tmp.unlink()

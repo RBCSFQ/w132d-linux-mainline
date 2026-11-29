@@ -133,6 +133,48 @@ class Apt(unittest.TestCase):
         self.assertEqual(self.candidate(), newer)
         self.assertTrue(list((site / 'dists/stable/main/binary-arm64/by-hash/SHA256').iterdir()))
 
+    def test_signed_forky_publication_keeps_existing_trixie_clients_on_trixie(self):
+        trixie_version, forky_version = '20261015.1.1', '20261016.2.1'
+        first = self.root / 'site-first'
+        state = repository.build(self.package_set(trixie_version), first, lock(trixie_version), self.key)
+        candidate = lock(forky_version)
+        candidate.update(build={'release': 'forky'}, primary_debian='forky')
+        site = self.root / 'site'
+        state = repository.build(self.package_set(forky_version), site, candidate, self.key, state, first.as_uri())
+        self.assertEqual(state['primary_debian'], 'forky')
+        self.assertEqual(state['schema'], 2)
+        self.assertEqual(state['channels']['stable'][0]['version'], trixie_version)
+        self.assertEqual(state['channels']['forky-stable'][0]['version'], forky_version)
+        self.assertIn('NotAutomatic: yes', (site / 'dists/forky-experimental/Release').read_text())
+
+        def point_to_repository(apt):
+            for source in (apt / 'sources.list.d').glob('*.sources'):
+                source.write_text(source.read_text().replace('https://zte-cloud-computer.github.io/w132d-linux-mainline',
+                                                            site.as_uri()).replace('/usr/share/keyrings/w132d-archive-keyring.gpg',
+                                                                                  str(self.keyring)))
+
+        point_to_repository(self.apt / 'etc/apt')
+        self.update()
+        self.assertEqual(self.candidate(), trixie_version)
+
+        release_lock = read_json(ROOT / 'config/sources.json')
+        release_lock.update(version=forky_version, source_date_epoch=1000, inputs={})
+        release_lock['build']['release'] = 'forky'
+        framework = self.root / 'framework'
+        framework.mkdir()
+        stage = build.stage(release_lock, framework, {})
+        shutil.copytree(stage / 'overlay/bsp-cli/etc/apt', self.apt / 'etc/apt', dirs_exist_ok=True)
+        point_to_repository(self.apt / 'etc/apt')
+        images.check_apt_sources(self.apt, site.as_uri(), 'forky')
+        self.assertEqual(channel.switch(self.apt, 'experimental'), 'forky-stable')
+        self.update()
+        self.assertEqual(self.candidate(), forky_version)
+
+        maintenance = dict(lock('20261017.3.1'), primary_debian='forky')
+        newer = repository.next_state(state, maintenance, [])
+        self.assertEqual(newer['primary_debian'], 'forky')
+        self.assertEqual(newer['channels']['forky-stable'], state['channels']['forky-stable'])
+
     def test_custom_pin_failure_leaves_both_files_untouched(self):
         pin = self.apt / 'etc/apt/preferences.d/w132d-kernel'
         source = self.apt / 'etc/apt/sources.list.d/w132d-experimental.sources'

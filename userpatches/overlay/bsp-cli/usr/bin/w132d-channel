@@ -12,16 +12,27 @@ PACKAGES = ("linux-image-edge-rockchip64", "linux-dtb-edge-rockchip64", "linux-h
             "linux-libc-dev-edge-rockchip64", "linux-u-boot-w132d-edge", "armbian-bsp-cli-w132d-edge")
 
 
+def source_suite(text, channel):
+    suites = re.findall(rf"(?m)^Suites:[ \t]+((?:[a-z]+-)?{channel})[ \t]*$", text)
+    if len(suites) != 1:
+        raise ValueError(f"APT source has no unique {channel} suite")
+    return suites[0]
+
+
 def switch(root, channel):
     """Validate both administrator-owned conffiles before replacing either."""
     root = Path(root)
     source = root / "etc/apt/sources.list.d/w132d-experimental.sources"
     pin = root / "etc/apt/preferences.d/w132d-kernel"
     original = {source: source.read_text(), pin: pin.read_text()}
+    stable = source_suite(source.with_name("w132d.sources").read_text(), "stable")
+    experimental = source_suite(original[source], "experimental")
+    if stable.removesuffix("stable") != experimental.removesuffix("experimental"):
+        raise ValueError("Stable and experimental sources target different Debian releases")
     enabled = "yes" if channel == "experimental" else "no"
     priority = "991" if channel == "experimental" else "-1"
     source_text, sources = re.subn(r"(?m)^Enabled:.*$", "Enabled: " + enabled, original[source])
-    pin_text, pins = re.subn(r"(Pin: release o=W132D,a=experimental\nPin-Priority:) -?\d+",
+    pin_text, pins = re.subn(rf"(Pin: release o=W132D,a={re.escape(experimental)}\nPin-Priority:) -?\d+",
                            r"\g<1> " + priority, original[pin])
     if sources != 1 or pins != 1:
         raise ValueError("Custom source or pin has no unique experimental rule; review it before switching")
@@ -35,6 +46,7 @@ def switch(root, channel):
         for path, text in original.items():
             path.write_text(text)
         raise
+    return stable
 
 
 def main(argv=None):
@@ -49,14 +61,14 @@ def main(argv=None):
     try:
         with Path("/run/lock/w132d-channel.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            switch(Path("/"), args.channel)
+            stable = switch(Path("/"), args.channel)
             subprocess.run(["apt-get", "update"], check=True)
             if args.downgrade:
                 installed = []
                 for name in PACKAGES:
                     query = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Status}", name], capture_output=True, text=True)
                     if query.returncode == 0 and query.stdout == "installed":
-                        installed.append(name + "/stable")
+                        installed.append(f"{name}/{stable}")
                 if installed:
                     subprocess.run(["apt-get", "install", "--allow-downgrades", *installed], check=True)
             else:

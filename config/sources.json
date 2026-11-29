@@ -1,15 +1,16 @@
 {
   "linux": {
     "repository": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git",
-    "tag": "v7.2.10",
-    "commit": "7b20d05fd38de8e0be168956f6fd241d750c7d69",
-    "url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.2.10.tar.xz",
-    "sha256": "2feaa70453e91f541be6a5c9078d8168e081af45a3d9718054850538cff2ebf3"
+    "tag": "v7.3.6",
+    "commit": "1a0388846138eda9f6eb4258ff227a223afc2f52",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.6.tar.xz",
+    "sha256": "8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723"
   },
   "armbian": {
     "repository": "https://github.com/armbian/build.git",
-    "tag": "v26.5.1",
-    "commit": "8de11a017f7f05a82c77850f8322928cb6a3b70c"
+    "version": "26.11.3",
+    "branch": "v26.11",
+    "commit": "9785444db509fd962d4588a518bfba08038b840e"
   },
   "uboot": {
     "repository": "https://github.com/u-boot/u-boot.git",
