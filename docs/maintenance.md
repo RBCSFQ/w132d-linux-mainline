@@ -11,6 +11,8 @@
 
 首次 stable 发布会生成完整镜像、刷写包、软件包和签名 APT 仓库。`initialize_repository` 仅允许缺失初始 Pages 状态，不用于跳过已有仓库的读取错误。
 
+仓库改名或迁移 Pages 时，确认新地址仍提供 `state.json`、`dists/` 和 `pool/`，并使用原来的签名密钥发布。新地址缺少历史产物时，先从原 Pages 快照恢复再继续发布。已安装设备的地址切换见 [APT 地址迁移](upgrades.md#apt-地址迁移)。
+
 镜像构建使用本地生成的项目软件包，构建阶段暂不启用项目 APT 源；根文件系统完成最后一次 APT 操作后恢复源配置。因此首次构建无需预先部署项目仓库，成品镜像仍默认启用 stable、禁用 experimental。
 
 ## 发布触发
@@ -62,6 +64,8 @@ Release 附件不可覆盖；重试只能复用内容一致的附件和锁定提
 | APT 已部署，Latest 更新失败 | 确认 Pages `state.json` 后重试发布任务 |
 
 在 Actions 选择 **Re-run failed jobs** 可复用 `verified-candidate`。重新运行所有任务会生成新的 attempt 和候选版本。
+
+改名后，旧候选的 `manifest.json` 仍记录旧 Pages 地址。从已更新 APT 配置的 main 手动发起新的 `channel=stable` 构建，生成预置新地址的完整镜像。
 
 ## 产物与保留
 

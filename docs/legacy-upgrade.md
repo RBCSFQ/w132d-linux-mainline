@@ -60,7 +60,7 @@ df -h / /boot
 set -euo pipefail
 WORK=/root/w132d-upgrade
 VERSION=20261128.46139506727.1
-URL="https://github.com/zte-cloud-computer/w132d-linux-mainline/releases/download/v$VERSION"
+URL="https://github.com/zte-cloud-computer/w132d-armbian/releases/download/v$VERSION"
 mkdir "$WORK"
 mkdir -p "$WORK"/{release,payload,reference,cache/partial,lists/partial,offline-lists/partial,empty.d}
 cd "$WORK/release"
@@ -234,13 +234,15 @@ for unit in "${UNITS[@]}"; do
 done
 "${APT[@]}" --yes install "${DEBS[@]}"
 
-# 明确接入新 stable 源，避免 --force-confold 留下旧源或旧 pin。
+# 恢复固定版本的源、pin 和公钥，再把 BSP 内置的地址切到改名后的 Pages。
 for path in etc/apt/sources.list.d/w132d.sources \
   etc/apt/sources.list.d/w132d-experimental.sources \
   etc/apt/preferences.d/w132d-kernel \
   usr/share/keyrings/w132d-archive-keyring.gpg; do
   install -D -m 0644 "$BASE/reference/$path" "/$path"
 done
+sed -i 's#^URIs: .*#URIs: https://zte-cloud-computer.github.io/w132d-armbian#' \
+  /etc/apt/sources.list.d/w132d{,-experimental}.sources
 for unit in "${UNITS[@]}"; do
   [[ -f "/usr/lib/systemd/system/$unit.service" ]]
   systemctl enable --force "$unit.service"

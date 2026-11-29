@@ -45,6 +45,7 @@ class Apt(unittest.TestCase):
         self.root_patch = patch.object(repository, 'ROOT', self.root)
         self.root_patch.start()
         self.apt = self.root / 'apt'
+        self.repository_url = read_json(ROOT / 'config/sources.json')['repository']
         shutil.copytree(ROOT / 'userpatches/overlay/bsp-cli/etc/apt', self.apt / 'etc/apt')
         for name in ('state/lists/partial', 'cache/archives/partial', 'log'):
             (self.apt / name).mkdir(parents=True, exist_ok=True)
@@ -88,7 +89,7 @@ class Apt(unittest.TestCase):
         self.assertEqual(state['channels']['experimental'], [])
         for name in ('w132d.sources', 'w132d-experimental.sources'):
             source = self.apt / 'etc/apt/sources.list.d' / name
-            source.write_text(source.read_text().replace('https://zte-cloud-computer.github.io/w132d-linux-mainline',
+            source.write_text(source.read_text().replace(self.repository_url,
                                                         site.as_uri()).replace('/usr/share/keyrings/w132d-archive-keyring.gpg',
                                                                               str(self.keyring)))
 
@@ -149,7 +150,7 @@ class Apt(unittest.TestCase):
 
         def point_to_repository(apt):
             for source in (apt / 'sources.list.d').glob('*.sources'):
-                source.write_text(source.read_text().replace('https://zte-cloud-computer.github.io/w132d-linux-mainline',
+                source.write_text(source.read_text().replace(self.repository_url,
                                                             site.as_uri()).replace('/usr/share/keyrings/w132d-archive-keyring.gpg',
                                                                                   str(self.keyring)))
 
@@ -198,7 +199,7 @@ class Apt(unittest.TestCase):
         packaged = {}
         for name in ('w132d.sources', 'w132d-experimental.sources'):
             source = sources / name
-            source.write_text(source.read_text().replace('https://zte-cloud-computer.github.io/w132d-linux-mainline',
+            source.write_text(source.read_text().replace(self.repository_url,
                                                         project.as_uri()).replace('/usr/share/keyrings/w132d-archive-keyring.gpg',
                                                                                  str(self.keyring)))
             packaged[name] = source.read_bytes()

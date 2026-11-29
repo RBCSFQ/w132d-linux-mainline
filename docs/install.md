@@ -4,7 +4,7 @@
 
 ## 准备
 
-从 [Latest Release](https://github.com/zte-cloud-computer/w132d-linux-mainline/releases/latest) 下载同一版本的 `w132d-flash.zip` 和 `SHA256SUMS`。将压缩包的 SHA256 与清单中 `w132d-flash.zip` 对应项比较：
+从 [Latest Release](https://github.com/zte-cloud-computer/w132d-armbian/releases/latest) 下载同一版本的 `w132d-flash.zip` 和 `SHA256SUMS`。将压缩包的 SHA256 与清单中 `w132d-flash.zip` 对应项比较：
 
 ```sh
 # Linux
@@ -48,6 +48,8 @@ sudo ./flash.sh
 首次启动会生成 SSH 密钥并扩展根分区，期间保持供电。通过路由器查看设备 IP，使用 `ssh root@<设备IP>` 登录。默认初始密码为 `1234`，首次登录会要求修改密码并创建普通用户。本地控制台也可完成初始化。
 
 后续使用普通用户登录，通过 `sudo` 管理系统；完成账户初始化后再开放远程访问。
+
+如果刷写的镜像仍预置旧 Pages 地址，请先按 [APT 地址迁移](upgrades.md#apt-地址迁移)换源。
 
 登录后更新软件：
 

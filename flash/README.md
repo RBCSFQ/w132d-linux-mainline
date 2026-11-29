@@ -61,4 +61,4 @@ powershell -ExecutionPolicy Bypass -File flash.ps1 --tool C:\Tools\rkdeveloptool
 
 图形版 RKDevTool 无法作为 `--tool` 使用。
 
-完整安装与故障说明见[项目文档](https://github.com/zte-cloud-computer/w132d-linux-mainline#文档)，与版本对应的文档包含在 Release 源码归档中。
+完整安装与故障说明见[项目文档](https://github.com/zte-cloud-computer/w132d-armbian#文档)，与版本对应的文档包含在 Release 源码归档中。

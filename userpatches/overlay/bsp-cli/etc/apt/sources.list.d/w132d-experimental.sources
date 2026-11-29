@@ -1,7 +1,7 @@
 # Enable with w132d-channel experimental.
 Enabled: no
 Types: deb
-URIs: https://zte-cloud-computer.github.io/w132d-linux-mainline
+URIs: https://zte-cloud-computer.github.io/w132d-armbian
 Suites: experimental
 Components: main
 Architectures: arm64

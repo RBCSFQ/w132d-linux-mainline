@@ -1,6 +1,6 @@
 # Stable is the default, including on experimental images.
 Types: deb
-URIs: https://zte-cloud-computer.github.io/w132d-linux-mainline
+URIs: https://zte-cloud-computer.github.io/w132d-armbian
 Suites: stable
 Components: main
 Architectures: arm64

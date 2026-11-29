@@ -2,6 +2,18 @@
 
 新安装系统默认使用签名的 stable APT 源。升级前备份应用数据和配置，并保留可用版本的完整刷写包。
 
+## APT 地址迁移
+
+仓库已改名为 `w132d-armbian`。从改名前构建的镜像安装或恢复的设备，如果仍使用旧 GitHub Pages 地址，请在设备上执行下面的命令。命令只替换项目源的旧地址，保留通道选择和签名配置。
+
+```sh
+sudo sed -i 's#^URIs: https://zte-cloud-computer\.github\.io/w132d-linux-mainline/*[[:blank:]]*$#URIs: https://zte-cloud-computer.github.io/w132d-armbian#' \
+  /etc/apt/sources.list.d/w132d*.sources
+sudo apt update
+```
+
+如果 `w132d.sources` 使用早期 Release `apt` 源（`Suites: ./`），请按[旧系统迁移](install.md#旧系统迁移)中适用的路径升级。
+
 ## 日常升级
 
 ```sh

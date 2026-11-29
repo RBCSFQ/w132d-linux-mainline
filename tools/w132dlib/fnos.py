@@ -102,7 +102,7 @@ def build(lock, base_image, expected):
     with database.open("a") as f:
         f.write("\n# ZTE W132D maintained kernel and bootloader\n")
         f.write(
-            "r790 :ZTE-W132D :rk3528 :rk3528-w132d.dtb :NA :u-boot.itb :idbloader.img :2GB-LPDDR4,32G-eMMC,WiFi,1Gb-Nic :rockchip/all :rockchip :rk3528 :extlinux.conf :w132d-linux-mainline :w132d :yes\n"
+            "r790 :ZTE-W132D :rk3528 :rk3528-w132d.dtb :NA :u-boot.itb :idbloader.img :2GB-LPDDR4,32G-eMMC,WiFi,1Gb-Nic :rockchip/all :rockchip :rk3528 :extlinux.conf :damonto :w132d :yes\n"
         )
     overlay = ROOT / "userpatches/overlay/bsp-cli"
     for name in ("etc/apt", "usr/share/keyrings", "usr/lib/firmware"):

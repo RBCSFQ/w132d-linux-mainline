@@ -1,6 +1,6 @@
 {
   "codecs": {
-    "repository": "https://github.com/zte-cloud-computer/w132d-linux-mainline",
+    "repository": "https://github.com/zte-cloud-computer/w132d-armbian",
     "commit": "0eae77166b92fb9397e3c83dc04139942762e373",
     "path": "patches/0004-ASoC-rockchip-add-the-RK3528-audio-codec-and-the-ES7.patch",
     "original_source": "armbian/linux-rockchip rk-6.1-rkr5; original import did not record its commit",

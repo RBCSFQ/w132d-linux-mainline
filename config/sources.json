@@ -99,7 +99,7 @@
     "partition_offset_mib": 16,
     "boot_size_mib": 512
   },
-  "repository": "https://zte-cloud-computer.github.io/w132d-linux-mainline",
+  "repository": "https://zte-cloud-computer.github.io/w132d-armbian",
   "fnos": {
     "repository": "https://github.com/ophub/fnnas.git",
     "commit": "2c34125dbc681dc24626399f5e74ca465309fc85"
