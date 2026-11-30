@@ -10,6 +10,50 @@ DRIVER = Path(__file__).resolve().parents[1] / 'userpatches/extensions/w132d/dri
 
 @unittest.skipUnless(shutil.which('cc'), 'A host C compiler is required')
 class TransportDriver(unittest.TestCase):
+    def test_loopcheck_stop_only_waits_for_other_work(self):
+        code = r'''
+#include <assert.h>
+#include <stddef.h>
+#define WCN_LOOPCHECK_INIT 0
+#define WCN_LOOPCHECK_OPEN 1
+#define WCN_INFO(...) ((void)0)
+struct work_struct { int unused; };
+struct delayed_work { struct work_struct work; };
+static struct { unsigned long status; struct delayed_work work; int completion; } loopcheck;
+static struct work_struct *running;
+static int canceled;
+static struct work_struct *current_work(void) { return running; }
+static int test_bit(unsigned int bit, const unsigned long *value) { return (*value >> bit) & 1; }
+static int test_and_clear_bit(unsigned int bit, unsigned long *value) {
+    int set = test_bit(bit, value);
+    *value &= ~(1UL << bit);
+    return set;
+}
+static void complete_all(int *completion) { ++*completion; }
+static void cancel_delayed_work_sync(struct delayed_work *work) {
+    assert(running != &work->work);
+    canceled++;
+}
+'''
+        source = (DRIVER / 'unisocwcn/platform/loopcheck.c').read_text()
+        code += function(source, 'stop_loopcheck')
+        code += r'''
+int main(void) {
+    loopcheck.status = 3;
+    running = &loopcheck.work.work;
+    stop_loopcheck();
+    assert(loopcheck.status == 1 && loopcheck.completion == 1 && canceled == 0);
+    stop_loopcheck();
+    assert(loopcheck.completion == 1);
+    loopcheck.status = 3;
+    running = NULL;
+    stop_loopcheck();
+    assert(loopcheck.status == 1 && loopcheck.completion == 2 && canceled == 1);
+    return 0;
+}
+'''
+        execute(code)
+
     def test_hci_batch_keeps_all_blocks_and_unsigned_lengths(self):
         code = r'''
 #include <assert.h>

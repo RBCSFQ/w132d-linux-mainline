@@ -236,6 +236,12 @@ class ImageChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     images.check_extlinux(boot)
 
+    def install_serial_getty_template(self):
+        unit = self.root / 'usr/lib/systemd/system/serial-getty@.service'
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text('[Service]\nExecStart=/sbin/agetty\n[Install]\nWantedBy=getty.target\n')
+        return unit
+
     def test_runtime_checks_firmware_links_executables_and_console(self):
         shutil.copytree(ROOT / 'userpatches/overlay/bsp-cli', self.root, dirs_exist_ok=True, symlinks=True)
         for name in ('sbin/modprobe', 'usr/bin/python3', 'usr/bin/ir-keytable', 'usr/libexec/bluetooth/bluetoothd'):
@@ -244,9 +250,10 @@ class ImageChecks(unittest.TestCase):
             target.touch(mode=0o755)
         for module in ('dbus', 'gi'):
             (self.root / 'usr/lib/python3/dist-packages' / module).mkdir(parents=True)
+        template = self.install_serial_getty_template()
         getty = self.root / 'etc/systemd/system/getty.target.wants'
         getty.mkdir(parents=True)
-        (getty / 'serial-getty@ttyS0.service').symlink_to('/usr/lib/systemd/system/serial-getty@.service')
+        (getty / 'serial-getty@ttyS0.service').symlink_to('/' + str(template.relative_to(self.root)))
         images.check_board_runtime(self.root)
         firmware = self.root / 'usr/lib/firmware/wifi_56630001_3ant.ini'
         firmware.unlink()
@@ -262,6 +269,50 @@ class ImageChecks(unittest.TestCase):
         (getty / 'serial-getty@ttyS2.service').symlink_to('missing.service')
         with self.assertRaisesRegex(ValueError, 'Unexpected UART2'):
             images.check_board_runtime(self.root)
+
+    def test_serial_getty_rejects_dangling_uart0_link(self):
+        template = self.install_serial_getty_template()
+        wants = self.root / 'etc/systemd/system/getty.target.wants'
+        wants.mkdir(parents=True)
+        (wants / 'serial-getty@ttyS0.service').symlink_to(os.path.relpath(template, wants))
+        images.check_serial_getty(self.root)
+        template.unlink()
+        with self.assertRaisesRegex(ValueError, 'UART0 serial getty unit is missing or invalid'):
+            images.check_serial_getty(self.root)
+
+    def test_serial_getty_accepts_udev_uart0_and_rejects_uart2(self):
+        rules = self.root / 'etc/udev/rules.d/99-armbian-serial-getty.rules'
+        rules.parent.mkdir(parents=True, exist_ok=True)
+        uart0 = 'KERNEL=="ttyS0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="serial-getty@%k.service"\n'
+        rules.write_text('# ' + uart0)
+        with self.assertRaisesRegex(ValueError, 'UART0 serial getty is not enabled'):
+            images.check_serial_getty(self.root)
+        rules.write_text(uart0)
+        with self.assertRaisesRegex(ValueError, 'UART0 serial getty unit is missing or invalid'):
+            images.check_serial_getty(self.root)
+        self.install_serial_getty_template()
+        images.check_serial_getty(self.root)
+        rules.write_text(uart0 + uart0.replace('ttyS0', 'ttyS2'))
+        with self.assertRaisesRegex(ValueError, 'Unexpected UART2'):
+            images.check_serial_getty(self.root)
+
+    def test_serial_getty_rejects_masks(self):
+        self.install_serial_getty_template()
+        rules = self.root / 'etc/udev/rules.d/99-armbian-serial-getty.rules'
+        rules.parent.mkdir(parents=True)
+        rules.write_text('KERNEL=="ttyS0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="serial-getty@%k.service"\n')
+        overrides = self.root / 'etc/systemd/system'
+        overrides.mkdir(parents=True)
+        for name in ('serial-getty@ttyS0.service', 'serial-getty@.service'):
+            with self.subTest(masked=name):
+                mask = overrides / name
+                mask.symlink_to('/dev/null')
+                with self.assertRaisesRegex(ValueError, 'UART0 serial getty is masked'):
+                    images.check_serial_getty(self.root)
+                mask.unlink()
+        (overrides / 'serial-getty@ttyS0.service').touch()
+        with self.assertRaisesRegex(ValueError, 'UART0 serial getty is masked'):
+            images.check_serial_getty(self.root)
 
 
 if __name__ == '__main__':

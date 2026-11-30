@@ -14,6 +14,7 @@
  * GNU General Public License for more details.
  */
 
+#include <linux/inetdevice.h>
 #include "sprdwl.h"
 #include "work.h"
 #include "rx_msg.h"
@@ -50,6 +51,27 @@ static struct sprdwl_work *sprdwl_get_work(struct sprdwl_priv *priv)
 	spin_unlock_bh(&priv->work_lock);
 
 	return sprdwl_work;
+}
+
+static void sprdwl_notify_ipv4(struct sprdwl_vif *vif)
+{
+	const struct in_ifaddr *ifa;
+	struct in_device *in_dev;
+	__be32 address = 0;
+
+	if (READ_ONCE(vif->sm_state) != SPRDWL_CONNECTED)
+		return;
+
+	/* Read the current address when the work runs, after any DHCP change. */
+	rcu_read_lock();
+	in_dev = __in_dev_get_rcu(vif->ndev);
+	ifa = in_dev ? rcu_dereference(in_dev->ifa_list) : NULL;
+	if (ifa)
+		address = ifa->ifa_local;
+	rcu_read_unlock();
+
+	if (address)
+		sprdwl_notify_ip(vif->priv, vif->ctx_id, SPRDWL_IPV4, (u8 *)&address);
 }
 
 static void sprdwl_do_work(struct work_struct *work)
@@ -95,6 +117,9 @@ static void sprdwl_do_work(struct work_struct *work)
 		case SPRDWL_WORK_NOTIFY_IP:
 			sprdwl_notify_ip(priv, vif->ctx_id, SPRDWL_IPV6,
 					 sprdwl_work->data);
+			break;
+		case SPRDWL_WORK_NOTIFY_IPV4:
+			sprdwl_notify_ipv4(vif);
 			break;
 		case SPRDWL_WORK_BA_MGMT:
 			ba_data = (struct sprdwl_ba_event_data *)sprdwl_work->data;
@@ -170,6 +195,19 @@ void sprdwl_queue_work(struct sprdwl_priv *priv,
 
 	if (!work_pending(&priv->work))
 		queue_work(priv->common_workq, &priv->work);
+}
+
+void sprdwl_queue_ipv4_notify(struct sprdwl_vif *vif)
+{
+	struct sprdwl_work *work = sprdwl_alloc_work(0);
+
+	if (!work)
+		return;
+
+	/* The firmware forgets its ARP offload address on (re)association. */
+	work->vif = vif;
+	work->id = SPRDWL_WORK_NOTIFY_IPV4;
+	sprdwl_queue_work(vif->priv, work);
 }
 
 void sprdwl_cancle_work(struct sprdwl_priv *priv, struct sprdwl_vif *vif)

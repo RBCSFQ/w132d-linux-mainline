@@ -10,6 +10,169 @@ DRIVER = Path(__file__).resolve().parents[1] / 'userpatches/extensions/w132d/dri
 
 @unittest.skipUnless(shutil.which('cc'), 'A host C compiler is required')
 class WifiDriver(unittest.TestCase):
+    def test_key_callbacks_keep_pairwise_and_group_keys_separate(self):
+        code = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+#define KERNEL_VERSION(a,b,c) (((a)<<16)+((b)<<8)+(c))
+#define SPRDWL_MAX_KEY_INDEX 5
+#define WLAN_MAX_KEY_LEN 32
+#define WLAN_CIPHER_SUITE_PMK 9
+#define SPRDWL_ROAM_OFFLOAD_SET_PMK 1
+#define SPRDWL_CIPHER_NONE 0
+#define wl_ndev_log(...) ((void)0)
+#define netdev_priv(ndev) ((ndev)->priv)
+struct wiphy { int unused; };
+struct net_device { void *priv; };
+struct wireless_dev { struct net_device *netdev; };
+struct key_params { int key_len, cipher; const u8 *key, *seq; };
+struct sprdwl_vif { int ctx_id, prwise_crypto, grp_crypto; void *priv;
+    u8 key[2][6][32], key_index[2], key_len[2][6]; };
+enum nl80211_key_type { NL80211_KEYTYPE_GROUP, NL80211_KEYTYPE_PAIRWISE,
+    NL80211_KEYTYPE_PEERKEY, NL80211_KEYTYPE_CIGTK };
+static int sent, deleted;
+static int sprdwl_add_cipher_key(struct sprdwl_vif *vif, bool pairwise, u8 index,
+    int cipher, const u8 *seq, const u8 *mac) { sent++; return 0; }
+static int sprdwl_del_key(void *priv, int ctx, u8 index, bool pairwise,
+    const u8 *mac) { deleted++; return 0; }
+static int sprdwl_set_roam_offload(void *priv, int ctx, int cmd, const u8 *key,
+    int len) { assert(0); return 0; }
+'''
+        source = (DRIVER / 'cfg80211.c').read_text()
+        for name in ('sprdwl_cfg80211_add_key', 'sprdwl_cfg80211_del_key'):
+            code += function(source, name) + '\n'
+        code += r'''
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+typedef enum nl80211_key_type key_type;
+#else
+typedef bool key_type;
+#endif
+static int (*const add)(struct wiphy *, struct wireless_dev *, int, u8,
+    key_type, const u8 *, struct key_params *) = sprdwl_cfg80211_add_key;
+static int (*const del)(struct wiphy *, struct wireless_dev *, int, u8,
+    key_type, const u8 *) = sprdwl_cfg80211_del_key;
+int main(void) {
+    struct sprdwl_vif vif = {0};
+    struct net_device ndev = {&vif};
+    struct wireless_dev wdev = {&ndev};
+    const u8 key[] = {0xab};
+    struct key_params params = {.key_len=sizeof(key), .key=key};
+    assert(!add(NULL, &wdev, 0, 1, NL80211_KEYTYPE_GROUP, NULL, &params));
+    assert(!add(NULL, &wdev, 0, 1, NL80211_KEYTYPE_PAIRWISE, NULL, &params));
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+    assert(add(NULL, &wdev, 0, 1, NL80211_KEYTYPE_CIGTK, NULL, &params) == -EOPNOTSUPP);
+    assert(del(NULL, &wdev, 0, 1, NL80211_KEYTYPE_CIGTK, NULL) == -EOPNOTSUPP);
+#endif
+    assert(sent == 2 && !deleted && vif.key_len[0][1] && vif.key_len[1][1]);
+    assert(!del(NULL, &wdev, 0, 1, NL80211_KEYTYPE_PAIRWISE, NULL));
+    assert(deleted == 1 && vif.key_len[0][1] && !vif.key_len[1][1]);
+    assert(!del(NULL, &wdev, 0, 1, NL80211_KEYTYPE_GROUP, NULL));
+    assert(deleted == 2 && !vif.key_len[0][1]);
+    return 0;
+}
+'''
+        for minor in (3, 4):
+            with self.subTest(kernel=f'7.{minor}'):
+                execute(f'#define LINUX_VERSION_CODE KERNEL_VERSION(7,{minor},0)\n' + code)
+
+    def test_regulatory_rules_use_the_firmware_format(self):
+        code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint32_t u32;
+#define KERNEL_VERSION(a,b,c) (((a)<<16)+((b)<<8)+(c))
+#define LINUX_VERSION_CODE KERNEL_VERSION(7,4,0)
+#define GENMASK(high,low) (((1U << ((high)+1)) - 1) & ~((1U << (low)) - 1))
+struct ieee80211_freq_range { u32 start, end, bandwidth; };
+struct ieee80211_power_rule { u32 gain, eirp; };
+struct ieee80211_reg_rule {
+    struct ieee80211_freq_range freq_range;
+    struct ieee80211_power_rule power_rule;
+    u32 wmm, flags, dfs_cac_ms, psd;
+};
+'''
+        header = (DRIVER / 'cfg80211.h').read_text()
+        code += header[header.index('struct unisoc_reg_rule {'):header.index('/* WIFI_EVENT_CONNECT */')]
+        code += function((DRIVER / 'cfg80211.c').read_text(), 'sprdwl_fill_reg_rule')
+        code += r'''
+int main(void) {
+    struct sprdwl_ieee80211_regdomain *domain = calloc(1, sizeof(*domain) + sizeof(domain->reg_rules[0]));
+    assert(domain);
+    domain->n_reg_rules = 1;
+    const struct ieee80211_reg_rule rule = {
+        .freq_range={5250000, 5330000, 80000}, .power_rule={600, 2000},
+        .wmm=0x12345678, .flags=(1 << 4) | (1 << 16) | (1 << 30),
+        .dfs_cac_ms=60000, .psd=0x87654321,
+    };
+    sprdwl_fill_reg_rule(domain, 0, &rule);
+    const struct unisoc_reg_rule *firmware = &domain->reg_rules[0];
+    assert(sizeof(*firmware) == 7 * sizeof(u32));
+    assert(firmware->freq_range.start == 5250000 && firmware->freq_range.end == 5330000);
+    assert(firmware->freq_range.bandwidth == 80000 && firmware->power_rule.eirp == 2000);
+    assert(firmware->power_rule.gain == 600 && firmware->dfs_cac_ms == 60000);
+    assert(firmware->flags == ((1 << 4) | (1 << 16)));
+    free(domain);
+    return 0;
+}
+'''
+        execute(code)
+
+    def test_ipv4_notification_reads_current_local_address(self):
+        code = r'''
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t __be32;
+#define READ_ONCE(value) (value)
+#define SPRDWL_CONNECTED 1
+#define SPRDWL_IPV4 1
+struct in_ifaddr { __be32 ifa_local, ifa_address; };
+struct in_device { struct in_ifaddr *ifa_list; };
+struct net_device { struct in_device *in_dev; };
+struct sprdwl_vif { int sm_state, ctx_id; struct net_device *ndev; void *priv; };
+static int rcu_locked, calls;
+static __be32 sent;
+static void rcu_read_lock(void) { rcu_locked++; }
+static void rcu_read_unlock(void) { rcu_locked--; }
+#define rcu_dereference(address) (assert(rcu_locked), (address))
+static struct in_device *__in_dev_get_rcu(struct net_device *dev) {
+    assert(rcu_locked); return dev->in_dev;
+}
+static void sprdwl_notify_ip(void *priv, int ctx, int type, u8 *address) {
+    assert(!rcu_locked && ctx == 7 && type == SPRDWL_IPV4);
+    memcpy(&sent, address, sizeof(sent)); calls++;
+}
+'''
+        code += function((DRIVER / 'work.c').read_text(), 'sprdwl_notify_ipv4')
+        code += r'''
+int main(void) {
+    struct in_ifaddr ifa = {.ifa_local=3, .ifa_address=4};
+    struct in_device in_dev = {.ifa_list=&ifa};
+    struct net_device dev = {.in_dev=&in_dev};
+    struct sprdwl_vif vif = {.ndev=&dev, .ctx_id=7};
+    sprdwl_notify_ipv4(&vif);
+    assert(calls == 0);
+    vif.sm_state = SPRDWL_CONNECTED;
+    sprdwl_notify_ipv4(&vif);
+    assert(calls == 1 && sent == 3);
+    ifa.ifa_local = 5;
+    sprdwl_notify_ipv4(&vif);
+    assert(calls == 2 && sent == 5);
+    in_dev.ifa_list = NULL;
+    sprdwl_notify_ipv4(&vif);
+    assert(calls == 2 && !rcu_locked);
+    return 0;
+}
+'''
+        execute(code)
+
     def test_cfg80211_cookies_match_firmware_notifications_and_cancellation(self):
         source = (DRIVER / 'cfg80211.c').read_text()
         callbacks = source[source.index('/* P2P related stuff */'):

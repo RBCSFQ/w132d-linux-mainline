@@ -36,6 +36,10 @@
       "Use compile-time firmware response buffer sizes instead of variable-length kernel stack arrays.",
       "Integrate Linux 6.7 through 7.1 API adaptations; 6.19 changes already present behind version guards.",
       "Accept cfg80211-assigned remain-on-channel and management TX cookies on Linux 7.3; preserve driver-assigned cookies on older kernels.",
+      "Handle Linux 7.4 cfg80211 key types and the removal of ndo_do_ioctl, adapted from armbian/uwe5622 bbb8aac1d7cf671af8dd07d3d9a17e0fd35ea880.",
+      "Use cfg80211 regulatory rules and marshal the firmware rule format, adapted from armbian/uwe5622 7621d0d677a416dbcca47f00b6a1c1c893348e21.",
+      "Restore IPv4 ARP offload after association, adapted from armbian/uwe5622 d2d6bc45c5ef9cefdd53e6c51cec3ba948b84972.",
+      "Avoid waiting for loopcheck work from that same work item, adapted from armbian/uwe5622 aa33e85e511fc9e63eafecc91e4f78ae730046c9.",
       "Omit unused embedded USB firmware and vendor utility programs.",
       "Use the UWE5621DS source directory and board Kconfig option; preserve wire identifiers and module ABI."
     ],

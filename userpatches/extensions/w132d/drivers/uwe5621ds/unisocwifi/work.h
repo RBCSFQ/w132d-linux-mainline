@@ -48,6 +48,7 @@ struct sprdwl_work {
 #define SPRDWL_WORK_FW_PWR_DOWN 16
 #define SPRDWL_WORK_HOST_WAKEUP_FW 17
 #define SPRDWL_WORK_VOWIFI_DATA_PROTECTION 18
+#define SPRDWL_WORK_NOTIFY_IPV4 19
 	u8 id;
 	u32 len;
 	DECLARE_FLEX_ARRAY(u8, data);
@@ -77,6 +78,7 @@ struct sprdwl_assert_info {
 struct sprdwl_work *sprdwl_alloc_work(int len);
 void sprdwl_queue_work(struct sprdwl_priv *priv,
 		       struct sprdwl_work *sprdwl_work);
+void sprdwl_queue_ipv4_notify(struct sprdwl_vif *vif);
 void sprdwl_cancle_work(struct sprdwl_priv *priv, struct sprdwl_vif *vif);
 int sprdwl_init_work(struct sprdwl_priv *priv);
 void sprdwl_deinit_work(struct sprdwl_priv *priv);
