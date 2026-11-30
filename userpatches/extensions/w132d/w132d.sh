@@ -7,6 +7,11 @@ source "${W132D_EXT}/locked.sh"
 export SOURCE_DATE_EPOCH
 source "${W132D_EXT}/cache.sh"
 
+# Newer Armbian releases provide ccache as an opt-in backend extension.
+if [[ -f "${SRC}/extensions/ccache.sh" ]]; then
+	enable_extension "ccache"
+fi
+
 function post_family_config__w132d() {
 	declare -g KERNELSOURCE="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
 	declare -g KERNELBRANCH="commit:${W132D_LINUX_SHA}"

@@ -104,8 +104,16 @@ class Extension(unittest.TestCase):
     def hook(self, script, **env):
         return output(['bash', '-e', '-o', 'pipefail', '-c',
                        'exit_with_error() { echo "$*" >&2; exit 1; }; '
+                       'enable_extension() { printf "%s\\n" "$1"; }; '
                        'source "$USERPATCHES_PATH/extensions/w132d/w132d.sh"; ' + script],
-                      env=dict(os.environ, USERPATCHES_PATH=str(self.userpatches), **env))
+                      env=dict(os.environ, SRC=str(self.root), USERPATCHES_PATH=str(self.userpatches), **env))
+
+    def test_enables_ccache_extension_when_available(self):
+        self.assertEqual(self.hook(':'), '')
+        ccache = self.root / 'extensions/ccache.sh'
+        ccache.parent.mkdir()
+        ccache.touch()
+        self.assertEqual(self.hook(':').strip(), 'ccache')
 
     def test_native_board_settings_select_locked_sources(self):
         settings = self.hook('post_family_config__w132d; '
