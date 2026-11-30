@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .common import PACKAGES, ROOT, output, require, run, sha256, write_json
 
+BSP_OVERLAY = ROOT / "userpatches/overlay/bsp-cli"
 RUNTIME_DEPENDS = "bluez, rfkill, ir-keytable, python3, python3-dbus, python3-gi, alsa-utils, util-linux, kmod, dbus, init-system-helpers, v4l-utils, libdrm-tests, wireless-regdb"
 MODULES = (
     "snd-soc-rk3528",
@@ -57,12 +58,19 @@ def select(directory, version, required):
     return found
 
 
-def finalize(path, epoch=None):
-    """Finalize before image installation and collection, with identical bytes.
+def _board_conffiles(overlay):
+    return {
+        "/" + path.relative_to(overlay).as_posix()
+        for path in (overlay / "etc").rglob("*")
+        if path.is_file()
+        and not path.is_symlink()
+        and path.name != ".DS_Store"
+        and "__pycache__" not in path.parts
+    }
 
-    Armbian has no control-field extension hook. This changes only the locally
-    produced packages, never the framework or the hashed upstream cache.
-    """
+
+def finalize(path, epoch=None, *, bsp_overlay=BSP_OVERLAY):
+    """Add project package metadata before image installation and collection."""
     path = Path(path)
     m = metadata(path)
     if m["Package"] not in (PACKAGES[0], PACKAGES[5]):
@@ -72,30 +80,49 @@ def finalize(path, epoch=None):
         if m["Package"] == PACKAGES[0]
         else RUNTIME_DEPENDS
     )
-    if all(x.strip() in m.get("Depends", "").split(", ") for x in addition.split(", ")):
+    needs_dependencies = not all(
+        dependency in m.get("Depends", "").split(", ")
+        for dependency in addition.split(", ")
+    )
+    is_bsp = m["Package"] == PACKAGES[5]
+    if not needs_dependencies and not is_bsp:
         return
-    with tempfile.TemporaryDirectory(prefix="w132d-deb-") as temp:
+    with tempfile.TemporaryDirectory(prefix=".w132d-deb-", dir=path.parent) as temp:
         directory = Path(temp) / "pkg"
-        run(["dpkg-deb", "--raw-extract", path, directory], stdout=subprocess.DEVNULL)
-        control = directory / "DEBIAN/control"
-        text = control.read_text()
-        if "Depends:" in text:
-            text = re.sub(
-                r"^Depends: (.*)$",
-                lambda x: x[0] + ", " + addition,
-                text,
-                flags=re.MULTILINE,
-            )
-        else:
-            text += "Depends: " + addition + "\n"
-        control.write_text(text)
+        control_dir = directory / "DEBIAN"
+        control_dir.mkdir(parents=True)
+        run(["dpkg-deb", "--control", path, control_dir], stdout=subprocess.DEVNULL)
+        missing_conffiles = []
+        if is_bsp:
+            # Armbian generates its own conffile list after the board overlay hook.
+            conffiles = control_dir / "conffiles"
+            existing = conffiles.read_text().splitlines() if conffiles.exists() else []
+            missing_conffiles = sorted(_board_conffiles(bsp_overlay).difference(existing))
+            if missing_conffiles:
+                conffiles.write_text("\n".join(existing + missing_conffiles) + "\n")
+        if not needs_dependencies and not missing_conffiles:
+            return
+        if needs_dependencies:
+            control = control_dir / "control"
+            text = control.read_text()
+            if "Depends:" in text:
+                text = re.sub(
+                    r"^Depends: (.*)$",
+                    lambda x: x[0] + ", " + addition,
+                    text,
+                    flags=re.MULTILINE,
+                )
+            else:
+                text += "Depends: " + addition + "\n"
+            control.write_text(text)
+        run(["dpkg-deb", "--extract", path, directory], stdout=subprocess.DEVNULL)
         epoch = int(
             epoch if epoch is not None else os.environ.get("SOURCE_DATE_EPOCH", "0")
         )
         for p in [directory, *directory.rglob("*")]:
             if not p.is_symlink():
                 os.utime(p, (epoch, epoch))
-        result = path.with_suffix(".finalized.deb")
+        result = Path(temp) / "finalized"
         run(
             ["dpkg-deb", "--root-owner-group", "-Zxz", "--build", directory, result],
             stdout=subprocess.DEVNULL,
@@ -104,13 +131,13 @@ def finalize(path, epoch=None):
         result.replace(path)
 
 
-def collect(directory, destination, lock, full=False):
+def collect(directory, destination, lock, full=False, *, bsp_overlay=BSP_OVERLAY):
     required = PACKAGES if full else PACKAGES[:4]
     selected = select(directory, lock["version"], required)
     dest = Path(destination)
     dest.mkdir(parents=True, exist_ok=True)
     for name, path in selected.items():
-        finalize(path, lock["source_date_epoch"])
+        finalize(path, lock["source_date_epoch"], bsp_overlay=bsp_overlay)
         target = dest / f"{name}_{lock['version']}_arm64.deb"
         if target.resolve() != path.resolve():
             shutil.copy2(path, target)
@@ -164,7 +191,7 @@ def check_dtb(path):
 
 
 def check_board_overlay(tree):
-    overlay = ROOT / "userpatches/overlay/bsp-cli"
+    overlay = BSP_OVERLAY
     for source in overlay.rglob("*"):
         if source.name == ".DS_Store" or "__pycache__" in source.parts:
             continue
@@ -261,15 +288,11 @@ def verify(directory, lock, full=False):
                 stdout=subprocess.DEVNULL,
             )
             conffiles = set((control / "conffiles").read_text().splitlines())
-            for config_file in (ROOT / "userpatches/overlay/bsp-cli/etc").rglob("*"):
-                if config_file.is_file():
-                    relative = config_file.relative_to(
-                        ROOT / "userpatches/overlay/bsp-cli"
-                    )
-                    require(
-                        "/" + str(relative) in conffiles,
-                        "Board configuration is not a conffile: " + str(relative),
-                    )
+            for conffile in sorted(_board_conffiles(BSP_OVERLAY)):
+                require(
+                    conffile in conffiles,
+                    "Board configuration is not a conffile: " + conffile.lstrip("/"),
+                )
             for script in ("postinst", "prerm", "postrm"):
                 require(
                     (control / script).is_file(),

@@ -11,8 +11,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from w132dlib import build, inputs, repository
-from w132dlib.common import ROOT, output, read_json, run
+from w132dlib import build, inputs, packages, repository
+from w132dlib.common import PACKAGES, ROOT, output, read_json, run, sha256
 
 
 class Upstreams(unittest.TestCase):
@@ -137,29 +137,55 @@ class Extension(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('rsync') and shutil.which('dpkg-deb'), 'BSP packaging tools are required')
     def test_bsp_owns_only_its_board_configuration(self):
+        from test_release import make_deb
+
         destination = self.root / 'bsp'
         (destination / 'DEBIAN').mkdir(parents=True)
         (destination / 'etc').mkdir()
         (destination / 'etc/armbian-release').write_text('BOARD=w132d\n')
-        conffiles = destination / 'DEBIAN/conffiles'
-        conffiles.write_text('/etc/upstream.conf\n')
         (destination / 'etc/upstream.conf').touch()
         (self.extension / 'inputs/wcn').write_bytes(b'firmware fixture')
         self.hook('artifact_package_hook_helper_board_side_functions() { :; }; '
                   'postinst_functions=(); postrm_functions=(); post_family_tweaks_bsp__w132d',
                   destination=str(destination))
-        owned = set(conffiles.read_text().splitlines())
-        self.assertIn('/etc/upstream.conf', owned)
-        self.assertNotIn('/etc/armbian-release', owned)
-        self.assertNotIn('/etc/default/cpufrequtils', owned)
-        for config in (self.userpatches / 'overlay/bsp-cli/etc').rglob('*'):
-            if config.is_file():
-                self.assertIn('/etc/' + str(config.relative_to(self.userpatches / 'overlay/bsp-cli/etc')), owned)
+        # Armbian regenerates the conffile list after the board hook.
+        (destination / 'DEBIAN/conffiles').write_text('/etc/upstream.conf\n')
+        version = self.candidate['version']
         (destination / 'DEBIAN/control').write_text(
-            'Package: w132d-bsp-test\nVersion: 1\nArchitecture: all\n'
+            f'Package: {PACKAGES[5]}\nVersion: {version}\nArchitecture: all\n'
+            f'Depends: {packages.RUNTIME_DEPENDS}\n'
             'Maintainer: Test <test@example.invalid>\nDescription: BSP fixture\n')
-        package = self.root / 'bsp.deb'
+        debs = self.root / 'debs'
+        debs.mkdir()
+        package = debs / 'bsp.deb'
         run(['dpkg-deb', '--root-owner-group', '--build', destination, package], stdout=subprocess.DEVNULL)
+        standalone = self.root / 'standalone.deb'
+        shutil.copy2(package, standalone)
+        kernel = make_deb(debs, PACKAGES[0], version, 'kernel.deb')
+        (debs / 'unrelated.deb').touch()
+        self.hook('declare -A image_artifacts_debs_reversioned=([linux-image]=kernel.deb '
+                  '[armbian-bsp-cli]=bsp.deb); '
+                  'install_artifact_deb_chroot() { :; }; pre_install_kernel_debs__w132d',
+                  DEB_STORAGE=str(debs))
+        self.assertEqual(packages.metadata(kernel)['Depends'], f'{PACKAGES[1]} (= {version})')
+
+        control = self.root / 'control'
+        run(['dpkg-deb', '--control', package, control], stdout=subprocess.DEVNULL)
+        overlay = self.userpatches / 'overlay/bsp-cli'
+        expected = {'/etc/upstream.conf'} | {
+            '/' + str(config.relative_to(overlay))
+            for config in (overlay / 'etc').rglob('*') if config.is_file()
+        }
+        self.assertCountEqual((control / 'conffiles').read_text().splitlines(), expected)
+        self.assertEqual(packages.metadata(package)['Depends'], packages.RUNTIME_DEPENDS)
+        packages.finalize(standalone, self.candidate['source_date_epoch'])
+        self.assertEqual(sha256(package), sha256(standalone))
+        before = sha256(package)
+        with patch.object(packages, 'run', wraps=run) as commands:
+            packages.finalize(package, self.candidate['source_date_epoch'])
+            self.assertEqual([call.args[0][1] for call in commands.call_args_list], ['--control'])
+        self.assertEqual(sha256(package), before)
+
         if os.geteuid() == 0:
             device = self.root / 'device'
             (device / 'var/lib/dpkg').mkdir(parents=True)
@@ -167,7 +193,7 @@ class Extension(unittest.TestCase):
             (device / 'etc/default').mkdir(parents=True)
             cpufreq = device / 'etc/default/cpufrequtils'
             cpufreq.write_text('GOVERNOR=schedutil\n')
-            run(['dpkg', '--root=' + str(device), '--install', package], input='', text=True,
+            run(['dpkg', '--root=' + str(device), '--unpack', package], input='', text=True,
                 stdout=subprocess.DEVNULL)
             self.assertEqual(cpufreq.read_text(), 'GOVERNOR=schedutil\n')
 

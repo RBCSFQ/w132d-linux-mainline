@@ -138,7 +138,8 @@ def build(lock, target="kernel", framework=None):
     framework = checkout(
         lock["armbian"], framework or ROOT / "cache/armbian" / lock["armbian"]["commit"]
     )
-    stage(lock, framework, files)
+    userpatches = stage(lock, framework, files)
+    bsp_overlay = userpatches / "overlay/bsp-cli"
     dest = ROOT / "out" / lock["version"]
     dest.mkdir(parents=True, exist_ok=True)
     write_json(dest / "manifest.json", lock)
@@ -168,14 +169,18 @@ def build(lock, target="kernel", framework=None):
     run(["bash", "./compile.sh", *command, *args], cwd=framework, env=env)
     if target in ("kernel", "image"):
         packages.collect(
-            framework / "output/debs", dest / "debs", lock, target == "image"
+            framework / "output/debs",
+            dest / "debs",
+            lock,
+            target == "image",
+            bsp_overlay=bsp_overlay,
         )
     else:
         name = packages.PACKAGES[4 if target == "uboot" else 5]
         selected = packages.select(framework / "output/debs", lock["version"], [name])
         (dest / "debs").mkdir(exist_ok=True)
         for path in selected.values():
-            packages.finalize(path, lock["source_date_epoch"])
+            packages.finalize(path, lock["source_date_epoch"], bsp_overlay=bsp_overlay)
             shutil.copy2(path, dest / "debs" / path.name)
     if target == "image":
         candidates = list((framework / "output/images").glob("*.img"))

@@ -73,10 +73,6 @@ function post_create_partitions__w132d() {
 function post_family_tweaks_bsp__w132d() {
 	rsync -a --exclude=__pycache__ --exclude=.DS_Store "${USERPATCHES_PATH}/overlay/bsp-cli/" "${destination}/"
 	install -Dm644 "${W132D_EXT}/inputs/wcn" "${destination}/usr/lib/firmware/uwe5622/wcnmodem-marlin3e.bin"
-	# Preserve board configuration without taking ownership of framework state
-	# such as armbian-release, which is rewritten during artifact reversioning.
-	find "${USERPATCHES_PATH}/overlay/bsp-cli/etc" -type f -printf '/etc/%P\n' >> "${destination}/DEBIAN/conffiles"
-	LC_ALL=C sort -u -o "${destination}/DEBIAN/conffiles" "${destination}/DEBIAN/conffiles"
 	postinst_functions+=(w132d_board_postinst)
 	postrm_functions+=(w132d_board_postrm)
 	artifact_package_hook_helper_board_side_functions "prerm" w132d_board_prerm
@@ -118,15 +114,18 @@ function w132d_board_postrm() {
 }
 
 function pre_install_kernel_debs__w132d() {
-	# Finalize the local output before image installation. Kernel-only builds
-	# use this same helper; the hashed Armbian artifact cache is never changed.
-	PYTHONPATH="${W132D_EXT}" python3 - "${DEB_STORAGE}" "${REVISION}" <<'PY'
+	# Use the same revisioned package paths as install_artifact_deb_chroot.
+	local kernel_deb="${image_artifacts_debs_reversioned[linux-image]:?Missing kernel image artifact}"
+	local bsp_deb="${image_artifacts_debs_reversioned[armbian-bsp-cli]:?Missing BSP artifact}"
+	PYTHONPATH="${W132D_EXT}" python3 - "${USERPATCHES_PATH}/overlay/bsp-cli" \
+		"${DEB_STORAGE}/${kernel_deb}" "${DEB_STORAGE}/${bsp_deb}" <<'PY'
 from pathlib import Path
 import sys
-from w132dlib.packages import finalize, metadata
-for path in Path(sys.argv[1]).rglob('*.deb'):
-    if metadata(path).get('Version') == sys.argv[2]:
-        finalize(path)
+from w132dlib.packages import finalize
+
+overlay = Path(sys.argv[1])
+for path in sys.argv[2:]:
+    finalize(path, bsp_overlay=overlay)
 PY
 	install_artifact_deb_chroot "linux-dtb"
 }
