@@ -19,16 +19,16 @@
 
 | 触发 | 构建与发布行为 |
 |---|---|
-| Pull Request | 执行检查并构建内核包。发布及签名仅在符合条件的 `main` 任务中执行 |
+| Pull Request | 根据变更运行测试或完整构建，并报告 `W132D CI` 结果 |
 | 推送至 `main` | 发布 experimental 内核包 |
 | 每六小时 | 检查上游来源和构建输入，检测到更新时构建完整 stable 镜像及配套软件包 |
 | 每日北京时间 10:43 | 启用 Debian 稳定版跟踪时检查新版本并按条件生成候选产物，否则执行常规 stable 检查 |
 | 手动 `kernel` / `image` | 默认使用 experimental 通道，选择 stable 时构建完整镜像 |
 | 手动 fnOS | 生成独立实验产物 |
 
-Pull Request 和推送至 `main` 的变更若仅涉及 `.md` 文件或 `examples/` 目录下的文件，将跳过构建。针对 Pull Request 的刷写脚本检查也会排除 `.md` 文件。
+只修改 `tests/` 的 Pull Request 运行静态检查和测试，跳过内核编译。只修改 Markdown 或 `examples/` 的 Pull Request 直接报告检查结果。这些变更推送至 `main` 时均跳过发布工作流。若配置合并所需的状态检查，可选择汇总测试和编译结果的 `W132D CI`。
 
-stable 仅从 `main` 分支的锁定提交发布，发布任务串行执行。常规定时发布根据上游来源和非 Markdown 构建输入判断是否需要构建。
+stable 仅从 `main` 分支的锁定提交发布，发布任务串行执行。常规定时发布根据上游来源和构建输入判断是否需要构建，Markdown 和 `tests/` 仍记录在完整清单中。
 
 ## 来源与版本
 

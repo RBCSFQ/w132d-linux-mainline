@@ -50,14 +50,18 @@ def lock(version='20261015.100.1', channel='stable'):
 
 
 class Inputs(unittest.TestCase):
-    def test_stable_update_detection_ignores_markdown_changes(self):
+    def test_stable_update_detection_ignores_tests_and_markdown_changes(self):
         released = lock()
-        released['inputs'] = {'flash/README.md': 'original', 'flash/flash.py': 'original'}
+        released['inputs'] = {'flash/README.md': 'original', 'flash/flash.py': 'original',
+                              'tests/test_release.py': 'original'}
         state = repository.next_state({}, released, [])
 
         current = copy.deepcopy(released)
         current['project_commit'] = 'b' * 40
         current['inputs']['flash/README.md'] = 'edited'
+        self.assertFalse(inputs.changed(current, state))
+
+        current['inputs']['tests/test_release.py'] = 'edited'
         self.assertFalse(inputs.changed(current, state))
 
         current['inputs']['flash/flash.py'] = 'edited'
@@ -463,6 +467,68 @@ class Publication(unittest.TestCase):
         self.assertLess(archive, sign)
         self.assertLess(sign, deploy)
         self.assertLess(deploy, latest)
+
+    @unittest.skipUnless(importlib.util.find_spec('yaml'), 'PyYAML is required for workflow checks')
+    def test_workflow_routes_pull_requests_by_changed_paths(self):
+        import yaml
+        workflow = yaml.load((ROOT / '.github/workflows/build.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertFalse(workflow['on']['pull_request'])
+        self.assertIn('tests/**', workflow['on']['push']['paths-ignore'])
+        scope = next(step['run'] for step in workflow['jobs']['prepare']['steps'] if step.get('id') == 'scope')
+
+        cases = (
+            (('README.md', 'examples/demo.py'), 'none'),
+            (('tests/unit/test_board.py', 'README.md'), 'tests'),
+            (('tests/unit/test_board.py', 'userpatches/board.sh'), 'build'),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'repo'
+            path = Path(temp) / 'output'
+            run(['git', 'init', '-q', root])
+            commit = ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                      '-c', 'commit.gpgsign=false']
+            run([*commit, 'commit', '-q', '--allow-empty', '-m', 'Base'], cwd=root)
+            base = output(['git', 'rev-parse', 'HEAD'], cwd=root)
+            env = dict(os.environ, EVENT='pull_request', GITHUB_OUTPUT=str(path))
+            run(['bash', '-e', '-c', scope], cwd=root, env=env)
+            self.assertEqual(path.read_text(), 'mode=build\n')
+
+            for files, expected in cases:
+                with self.subTest(files=files):
+                    run(['git', 'checkout', '-q', '--detach', base], cwd=root)
+                    for name in files:
+                        target = root / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.touch()
+                    run(['git', 'add', '--', *files], cwd=root)
+                    run([*commit, 'commit', '-q', '-m', 'PR change'], cwd=root)
+                    topic = output(['git', 'rev-parse', 'HEAD'], cwd=root)
+                    run(['git', 'checkout', '-q', '--detach', base], cwd=root)
+                    run([*commit, 'merge', '-q', '--no-ff', '--no-edit', topic], cwd=root)
+                    path.write_text('')
+                    run(['bash', '-e', '-c', scope], cwd=root, env=env)
+                    self.assertEqual(path.read_text(), f'mode={expected}\n')
+
+    @unittest.skipUnless(importlib.util.find_spec('yaml'), 'PyYAML is required for workflow checks')
+    def test_pull_request_status_requires_the_selected_jobs_to_succeed(self):
+        import yaml
+        workflow = yaml.load((ROOT / '.github/workflows/build.yml').read_text(), Loader=yaml.BaseLoader)
+        status = workflow['jobs']['pr-status']['steps'][0]['run']
+        cases = (
+            ('none', 'success', 'skipped', 'skipped', 0),
+            ('none', 'failure', 'skipped', 'skipped', 1),
+            ('tests', 'success', 'success', 'skipped', 0),
+            ('tests', 'success', 'failure', 'skipped', 1),
+            ('build', 'success', 'success', 'success', 0),
+            ('build', 'success', 'success', 'skipped', 1),
+        )
+        for mode, prepare, checks, compile_result, expected in cases:
+            with self.subTest(mode=mode, prepare=prepare, checks=checks, compile_result=compile_result):
+                result = subprocess.run(
+                    ['bash', '-e', '-c', status], capture_output=True, text=True,
+                    env=dict(os.environ, MODE=mode, PREPARE_RESULT=prepare,
+                             CHECKS_RESULT=checks, COMPILE_RESULT=compile_result))
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
 
 class ImmutablePublication(unittest.TestCase):

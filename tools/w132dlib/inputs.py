@@ -191,11 +191,11 @@ def source_hashes():
 
 
 def maintained_digest(lock):
-    """Hash build inputs while retaining documentation in the full lock."""
+    """Hash build inputs while retaining documentation and tests in the full lock."""
     build_inputs = {
         name: digest
         for name, digest in lock.get("inputs", {}).items()
-        if not name.endswith(".md")
+        if not name.endswith(".md") and not name.startswith("tests/")
     }
     digest = hashlib.sha256()
     digest.update(

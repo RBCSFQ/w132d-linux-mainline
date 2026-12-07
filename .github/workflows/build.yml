@@ -2,10 +2,9 @@ name: W132D build and release
 
 on:
   pull_request:
-    paths-ignore: ['examples/**', '**.md']
   push:
     branches: [main]
-    paths-ignore: ['examples/**', '**.md']
+    paths-ignore: ['examples/**', 'tests/**', '**.md']
   schedule:
     - cron: '17 */6 * * *'
     - cron: '43 2 * * *'
@@ -48,6 +47,7 @@ jobs:
       actions: read
       contents: read
     outputs:
+      mode: ${{ steps.scope.outputs.mode }}
       changed: ${{ steps.lock.outputs.changed }}
       version: ${{ steps.lock.outputs.version }}
       commit: ${{ steps.lock.outputs.commit }}
@@ -59,9 +59,31 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '1' }}
           persist-credentials: false
+      - name: Determine pull request checks
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          mode=build
+          # Compare the tested merge tree with its base parent. If that diff
+          # is unavailable, run the full build.
+          if [[ "$EVENT" == pull_request ]] &&
+              git rev-parse --verify --quiet HEAD^2 >/dev/null &&
+              git diff --quiet --no-renames HEAD^1 HEAD -- . \
+                ':(top,glob,exclude)tests/**' \
+                ':(top,glob,exclude)examples/**' \
+                ':(top,glob,exclude)**/*.md'; then
+            mode=none
+            if ! git diff --quiet --no-renames HEAD^1 HEAD -- tests/ ':(top,glob,exclude)**/*.md'; then
+              mode=tests
+            fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - name: Resolve and lock official inputs
         id: lock
+        if: steps.scope.outputs.mode == 'build'
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
@@ -97,6 +119,7 @@ jobs:
           tools/w132d fetch --latest --channel "$CHANNEL" --outputs "$GITHUB_OUTPUT" "${options[@]}"
           echo "target=$TARGET" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
+        if: steps.scope.outputs.mode == 'build'
         with:
           name: input-lock
           path: out/manifest.json
@@ -104,15 +127,16 @@ jobs:
 
   checks:
     needs: prepare
-    if: needs.prepare.outputs.changed == 'true'
+    if: needs.prepare.outputs.mode == 'tests' || needs.prepare.outputs.changed == 'true'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ needs.prepare.outputs.commit || github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v8
+        if: needs.prepare.outputs.changed == 'true'
         with:
           name: input-lock
           path: out
@@ -125,8 +149,10 @@ jobs:
           docker run --rm -e CI=true -v "$PWD:/work" -v "$PWD/cache/check-tools/bin/actionlint:/usr/local/bin/actionlint:ro" w132d-check tools/w132d verify static
           docker run --rm -v "$PWD:/work" w132d-check tools/w132d verify tests
       - name: Strict patches, board drivers, DTB and schema gate
+        if: needs.prepare.outputs.changed == 'true'
         run: docker run --rm -v "$PWD:/work" w132d-check tools/w132d verify patches --jobs 4
       - uses: actions/upload-artifact@v7
+        if: needs.prepare.outputs.changed == 'true'
         with:
           name: patch-report
           path: out/${{ needs.prepare.outputs.version }}/patch-verification.json
@@ -134,6 +160,7 @@ jobs:
 
   compile:
     needs: [prepare, checks]
+    if: needs.prepare.outputs.changed == 'true'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 360
     steps:
@@ -172,6 +199,28 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 30
+
+  pr-status:
+    name: W132D CI
+    needs: [prepare, checks, compile]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Report pull request result
+        env:
+          MODE: ${{ needs.prepare.outputs.mode }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          COMPILE_RESULT: ${{ needs.compile.result }}
+        run: |
+          printf 'Mode %s, prepare %s, checks %s, compile %s\n' "$MODE" "$PREPARE_RESULT" "$CHECKS_RESULT" "$COMPILE_RESULT"
+          [[ "$PREPARE_RESULT" == success ]] || exit 1
+          case "$MODE" in
+            none) ;;
+            tests) [[ "$CHECKS_RESULT" == success ]] ;;
+            build) [[ "$CHECKS_RESULT" == success && "$COMPILE_RESULT" == success ]] ;;
+            *) exit 1 ;;
+          esac
 
   flash-tools:
     needs: prepare
