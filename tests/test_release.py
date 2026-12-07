@@ -5,6 +5,7 @@ import difflib
 import importlib.util
 import json
 from datetime import datetime, timezone
+from email.message import Message
 import os
 from pathlib import Path
 import shutil
@@ -20,6 +21,12 @@ from urllib.error import HTTPError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from w132dlib import build, cli, inputs, packages, repository, release, verification
 from w132dlib.common import ROOT, PACKAGES, digest_tree, output, read_json, run, sha256, write_json
+
+
+def load_build_workflow():
+    import yaml  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
+
+    return yaml.load((ROOT / '.github/workflows/build.yml').read_text(), Loader=yaml.BaseLoader)
 
 
 def make_deb(directory, name, version, filename='opaque.deb', payload=None):
@@ -191,8 +198,8 @@ class Inputs(unittest.TestCase):
             newer = copy.deepcopy(current)
             newer.update(version='20261016.101.1', project_commit='b' * 40)
             self.assertFalse(inputs.changed(newer))
-        error = HTTPError('https://example.invalid', 503, 'Unavailable', None, None)
-        with patch.object(repository, 'api', side_effect=error):
+        with HTTPError('https://example.invalid', 503, 'Unavailable', Message(), None) as error, \
+                patch.object(repository, 'api', side_effect=error):
             with self.assertRaises(HTTPError):
                 repository.remote_state('https://example.invalid')
 
@@ -380,9 +387,14 @@ class ReleasePackaging(unittest.TestCase):
         with tarfile.open(self.dest / 'sources.tar.gz') as archive:
             self.assertEqual(set(archive.getnames()), {'linux.tar.xz', 'project.tar', 'uboot.tar',
                                                       'armbian.tar', 'manifest.json'})
-            self.assertEqual(json.load(archive.extractfile('manifest.json')), current)
+            manifest = archive.extractfile('manifest.json')
+            assert manifest is not None
+            with manifest:
+                self.assertEqual(json.load(manifest), current)
             for name, prefix in (('project', 'w132d'), ('uboot', 'uboot'), ('armbian', 'armbian')):
-                with tarfile.open(fileobj=archive.extractfile(name + '.tar')) as sources:
+                entry = archive.extractfile(name + '.tar')
+                assert entry is not None
+                with entry, tarfile.open(fileobj=entry) as sources:
                     self.assertIn(prefix + '/README.md', sources.getnames())
         self.assertFalse(list((self.root / 'cache').glob('release-source-*')))
 
@@ -449,8 +461,7 @@ class Publication(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('python3') and importlib.util.find_spec('yaml'), 'PyYAML is required for workflow checks')
     def test_workflow_serializes_and_separates_secrets(self):
-        import yaml
-        workflow = yaml.load((ROOT / '.github/workflows/build.yml').read_text(), Loader=yaml.BaseLoader)
+        workflow = load_build_workflow()
         self.assertEqual(workflow['concurrency']['cancel-in-progress'], 'false')
         self.assertEqual(workflow['permissions']['contents'], 'read')
         self.assertEqual(workflow['on']['schedule'][1]['cron'], '43 2 * * *')
@@ -470,8 +481,7 @@ class Publication(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec('yaml'), 'PyYAML is required for workflow checks')
     def test_workflow_routes_pull_requests_by_changed_paths(self):
-        import yaml
-        workflow = yaml.load((ROOT / '.github/workflows/build.yml').read_text(), Loader=yaml.BaseLoader)
+        workflow = load_build_workflow()
         self.assertFalse(workflow['on']['pull_request'])
         self.assertIn('tests/**', workflow['on']['push']['paths-ignore'])
         scope = next(step['run'] for step in workflow['jobs']['prepare']['steps'] if step.get('id') == 'scope')
@@ -511,8 +521,7 @@ class Publication(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec('yaml'), 'PyYAML is required for workflow checks')
     def test_pull_request_status_requires_the_selected_jobs_to_succeed(self):
-        import yaml
-        workflow = yaml.load((ROOT / '.github/workflows/build.yml').read_text(), Loader=yaml.BaseLoader)
+        workflow = load_build_workflow()
         status = workflow['jobs']['pr-status']['steps'][0]['run']
         cases = (
             ('none', 'success', 'skipped', 'skipped', 0),
@@ -540,9 +549,11 @@ class ImmutablePublication(unittest.TestCase):
         self.repo = 'owner/repo'
         self.assets = {}
         self.commands = []
-        self.existing = {'tag_name': 'v' + self.current['version'],
-                         'target_commitish': self.current['project_commit'],
-                         'draft': False, 'prerelease': False}
+        self.existing: dict[str, str | bool] | None = {
+            'tag_name': 'v' + self.current['version'],
+            'target_commitish': self.current['project_commit'],
+            'draft': False, 'prerelease': False,
+        }
         write_json(self.root / 'manifest.json', self.current)
         write_json(self.root / 'debs/packages.json', [])
         (self.root / 'debs/kernel.deb').write_bytes(b'sealed package')
@@ -552,14 +563,12 @@ class ImmutablePublication(unittest.TestCase):
         write_json(self.root / 'candidate.json', candidate)
         (self.root / 'SHA256SUMS').write_text(release.publication_sums(self.root, candidate))
         self.files = {path.name: path.read_bytes() for path in release.publication_files(self.root, candidate)}
-        for target, name, options in (
-                (release, 'verify', {'return_value': self.current}),
-                (repository, 'remote_state', {'return_value': {'channels': {}}}),
-                (release, 'run', {'side_effect': self.gh}),
-                (release, 'output', {'side_effect': lambda args: self.gh(args).stdout.strip()})):
-            mock = patch.object(target, name, **options)
-            mock.start()
-            self.addCleanup(mock.stop)
+        for mock in (
+                patch.object(release, 'verify', return_value=self.current),
+                patch.object(repository, 'remote_state', return_value={'channels': {}}),
+                patch.object(release, 'run', side_effect=self.gh),
+                patch.object(release, 'output', side_effect=lambda args: self.gh(args).stdout.strip())):
+            self.enterContext(mock)
 
     def gh(self, args, **kwargs):
         args = [str(arg) for arg in args]
@@ -601,6 +610,7 @@ class ImmutablePublication(unittest.TestCase):
                 with self.subTest(channel=channel, prerelease=prerelease, assets=count):
                     self.current['channel'] = channel
                     self.current['version'] = '20261015.100.1' + ('~experimental' if channel == 'experimental' else '')
+                    assert self.existing is not None
                     self.existing['tag_name'] = 'v' + self.current['version'].replace('~', '-')
                     self.existing['prerelease'] = prerelease
                     self.assets = dict(list(self.files.items())[:count])
@@ -615,6 +625,7 @@ class ImmutablePublication(unittest.TestCase):
     def test_experimental_release_cannot_be_promoted(self):
         self.current['channel'] = 'experimental'
         self.current['version'] += '~experimental'
+        assert self.existing is not None
         self.existing['tag_name'] = 'v' + self.current['version'].replace('~', '-')
         with self.assertRaisesRegex(ValueError, 'channel mismatch'):
             release.immutable(self.root, self.repo)

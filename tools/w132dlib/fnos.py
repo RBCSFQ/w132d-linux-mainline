@@ -3,14 +3,13 @@
 
 import os
 import shutil
-import subprocess
 import tarfile
 from pathlib import Path
 
 from . import packages
 from .build import build as build_armbian
 from .build import checkout
-from .common import PACKAGES, ROOT, output, require, run, sha256, write_json
+from .common import PACKAGES, ROOT, require, run, sha256, write_json
 from .inputs import fetch, validate_lock
 
 
@@ -25,10 +24,8 @@ def replace_once(path, before, after):
 def build(lock, base_image, expected):
     validate_lock(lock)
     require(lock["channel"] == "experimental", "fnOS is a manual experimental artifact")
-    require(
-        base_image is not None and expected,
-        "fnOS requires an explicit base image and trusted SHA256",
-    )
+    if base_image is None or not expected:
+        raise ValueError("fnOS requires an explicit base image and trusted SHA256")
     base = Path(base_image).resolve()
     require(sha256(base) == expected, "fnOS base image checksum mismatch")
     for target in ("kernel", "uboot", "bsp"):

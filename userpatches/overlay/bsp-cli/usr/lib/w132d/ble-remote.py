@@ -9,15 +9,19 @@ window is opened by w132d-ble-pair. UUIDs and Report Reference descriptors
 identify channels; addresses and charXXXX handles are not stable identifiers.
 Bonded devices reconnect through the kernel accept list. Never disconnect an
 in-flight SMP exchange. All D-Bus calls run on the GLib main-loop thread."""
+from __future__ import annotations
+
 import os
 import struct
 import subprocess
 import time
+from typing import TypedDict
 
-import dbus
-import dbus.service
-import dbus.mainloop.glib
-from gi.repository import GLib
+# These bindings are provided by the board's Debian packages.
+import dbus  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
+import dbus.service  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
+import dbus.mainloop.glib  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
+from gi.repository import GLib  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
 
 NAME_PREFIXES = ("CMCC_Voice", "IFLY", "YYYKQ", "电信")
 ADAPTER = "/org/bluez/hci0"
@@ -59,7 +63,7 @@ def log(*a):
 
 
 class Uhid:
-    def __init__(self):
+    def __init__(self) -> None:
         self.fd = os.open("/dev/uhid", os.O_RDWR | os.O_NONBLOCK)
         os.write(self.fd, struct.pack("<I", UHID_CREATE2) + struct.pack(
             "<128s64s64sHHIIII4096s",
@@ -75,15 +79,16 @@ class Uhid:
             pass
         return True
 
-    def send(self, data):
+    def send(self, data: bytes) -> None:
         try:
             os.write(self.fd, struct.pack("<IH", UHID_INPUT2, len(data)) + data)
         except OSError as e:
             log("uhid write failed:", e)
 
 
-bus = None
-uhid = None
+# main() initializes both before registering any callbacks.
+bus: dbus.bus.BusConnection
+uhid: Uhid
 stats = {"kb": 0, "cc": 0, "voice": 0}
 # Measured 0x2908 report map; avoid fifteen reads during the short connection window.
 
@@ -92,7 +97,14 @@ KNOWN_REPORTS = {
     "char0037": (0xFB, 2), "char003a": (0xF8, 1), "char003e": (0xFA, 2),
     "char0041": (0xF9, 1), "char0045": (0x04, 1),
 }
-rmap = {"by_id": {}, "by_path": {}}
+
+
+class ReportMap(TypedDict):
+    by_id: dict[tuple[int, int], str]
+    by_path: dict[str, tuple[int, int]]
+
+
+rmap: ReportMap = {"by_id": {}, "by_path": {}}
 
 
 def clear_report_map():
@@ -101,7 +113,7 @@ def clear_report_map():
     rmap["by_path"].clear()
 
 
-def seed_known_report_map(dev):
+def seed_known_report_map(dev: str) -> int:
     """Populate the fixed report table from the current managed-object snapshot.
 
     This performs no ATT I/O.  In particular it also records Output reports,
@@ -275,7 +287,7 @@ def chars_of(dev):
     return reports, voice
 
 
-def read_pair_session():
+def read_pair_session() -> tuple[float, str, str] | None:
     try:
         with open(PAIR_FLAG) as f:
             fields = f.read().strip().split()
@@ -287,7 +299,7 @@ def read_pair_session():
         return None
 
 
-def pairing_session():
+def pairing_session() -> tuple[float, str, str] | None:
     session = read_pair_session()
     if session is None:
         return None
@@ -485,12 +497,10 @@ can succeed against cached state; ReadValue reaches the peer."""
         state["probing"] = False
         # Wait for ServicesResolved: encryption and ATT setup lag behind ACL connection.
         
-        n = ""
         try:
             n = _e.get_dbus_name() or ""
-            msg = str(_e)
         except Exception:
-            msg = str(_e)
+            n = ""
         # Only InProgress is transient here. Not connected after resolution means a stale link.
         
         if "InProgress" in n:
@@ -737,7 +747,7 @@ def on_voice_report(body):
 # --------------------------------------------------------------------------
 # Route notifications by Report Reference ID, never payload size.
 # --------------------------------------------------------------------------
-def dispatch_notification(path, data):
+def dispatch_notification(path: str, data: bytes) -> None:
     ent = rmap["by_path"].get(path)
     if ent is None:
         # Use the known map immediately so initial key notifications are not lost.
@@ -956,7 +966,9 @@ def connection_changed(connected):
         voice["fails"] = 0
 
 
-def on_props(iface, changed, invalidated, path=None):
+def on_props(iface, changed, invalidated, path: str | None = None):
+    if path is None:
+        return
     if iface == "org.bluez.GattCharacteristic1" and "Value" in changed:
         leaf = path.rsplit("/", 1)[-1]
         # Ignore non-report Value changes from battery/profile updates and liveness probes.
@@ -1021,8 +1033,7 @@ def tick():
 
 def _tick():
     session = pairing_session()
-    pairing = session is not None
-    set_pairable(pairing)
+    set_pairable(session is not None)
 
     dev = state["dev"] or find_device()
     if dev != state["dev"]:
@@ -1031,7 +1042,7 @@ def _tick():
     if dev is None:
         # Bonded devices use the controller accept list; scan only during explicit pairing windows.
         
-        set_discovery(pairing)
+        set_discovery(session is not None)
         return True
 
     try:
@@ -1054,10 +1065,9 @@ def _tick():
     # A missing Pair reply after restart must not delete a newly established bond.
     
     
-    if pairing and paired and (session[2] == "unbound" or
-                               state.get("pair_token") == session[1]):
+    if session is not None and paired and (session[2] == "unbound" or
+                                          state.get("pair_token") == session[1]):
         _finish_pair(session[1])
-        pairing = False
         session = None
 
     # Subscribe before checking busy so initial Value notifications reach this client.
@@ -1071,7 +1081,7 @@ def _tick():
 
     # Pairing window: remove the old bond before starting a new one.
     # Pair on an existing bond returns AlreadyExists and causes a retry loop.
-    if pairing and paired:
+    if session is not None and paired:
         token = session[1]
         set_discovery(False)
         try:
@@ -1099,7 +1109,7 @@ def _tick():
             pass
         # Check pairing inside the connected path because accept-list reconnection may already have run.
         # Wait for ServicesResolved so ATT security has a valid channel.
-        if pairing and not paired and resolved:
+        if session is not None and not paired and resolved:
             token = session[1]
             set_discovery(False)
             state["busy"] = True
@@ -1153,7 +1163,7 @@ def _tick():
         return True
 
     # Disconnected state.
-    if not pairing:
+    if session is None:
         # Let the controller accept list reconnect; avoid blocking GLib with Connect().
         
         set_discovery(False)

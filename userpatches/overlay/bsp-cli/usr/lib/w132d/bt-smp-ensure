@@ -4,7 +4,7 @@
 from pathlib import Path
 import sys
 import time
-import dbus
+import dbus  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
 
 
 def smp_registered(path=Path("/sys/kernel/debug/bluetooth/l2cap")):

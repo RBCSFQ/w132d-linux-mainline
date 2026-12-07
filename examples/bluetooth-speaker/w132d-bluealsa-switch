@@ -7,9 +7,10 @@ import re
 import signal
 import subprocess
 
-import dbus
-from dbus.mainloop.glib import DBusGMainLoop
-from gi.repository import GLib
+# These bindings are provided by Debian packages.
+import dbus  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
+from dbus.mainloop.glib import DBusGMainLoop  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
+from gi.repository import GLib  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
 
 BLUEALSA = "org.bluealsa"
 BLUEZ = "org.bluez"
@@ -187,7 +188,10 @@ class PlaybackSwitch:
             logging.warning("Playback process exited with status %s", self.process.returncode)
             self.process = None
         if self.selected and self.process is None:
-            address = DEVICE_ADDRESS.search(self.selected)[1].replace("_", ":")
+            match = DEVICE_ADDRESS.search(self.selected)
+            if match is None:
+                return GLib.SOURCE_CONTINUE
+            address = match[1].replace("_", ":")
             try:
                 self.process = subprocess.Popen([
                     "/usr/bin/bluealsa-aplay", "--loglevel=warning",

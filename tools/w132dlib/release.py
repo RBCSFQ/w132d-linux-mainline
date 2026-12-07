@@ -264,7 +264,6 @@ def latest(directory, repository, attempts=12, delay=5):
     from .repository import publishable, remote_state
     lock = verify(directory)
     suite = apt_suite(debian_release(lock), lock["channel"])
-    history = []
     for attempt in range(attempts):
         state = remote_state(lock["repository"], lock.get("initialize_repository", False))
         require(publishable(lock, state), "This Debian candidate is restricted to validation builds")
@@ -276,7 +275,8 @@ def latest(directory, repository, attempts=12, delay=5):
             require(not version_newer(history[0]["version"], lock["version"]), "A newer APT candidate is already deployed")
         if attempt + 1 < attempts:
             time.sleep(delay)
-    require(bool(history) and history[0]["version"] == lock["version"], "APT deployment is not serving this candidate; Latest was not changed")
+    else:
+        raise ValueError("APT deployment is not serving this candidate; Latest was not changed")
     require(history[0]["project_commit"] == lock["project_commit"], "Deployed project commit mismatch")
     tag = "v" + lock["version"].replace("~", "-")
     if lock["channel"] == "stable":

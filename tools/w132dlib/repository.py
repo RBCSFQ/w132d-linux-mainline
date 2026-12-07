@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
 from urllib.error import HTTPError
@@ -26,7 +26,6 @@ from .common import (
     write_json,
 )
 from .inputs import ARMBIAN_API, maintained_digest
-from .packages import metadata
 
 RETENTION = {"stable": 3, "experimental": 2}
 MAX_BYTES = 900 * 1024 * 1024  # Leave headroom under the Pages 1 GB site limit.
@@ -212,10 +211,8 @@ def build(directory, destination, lock, key, previous=None, previous_url=None):
                     if source.is_file() and sha256(source) == item["sha256"]:
                         shutil.copy2(source, target)
                     else:
-                        require(
-                            previous_url is not None,
-                            "Previous repository URL required for retained packages",
-                        )
+                        if previous_url is None:
+                            raise ValueError("Previous repository URL required for retained packages")
                         download(
                             previous_url.rstrip("/") + "/" + item["path"],
                             target,

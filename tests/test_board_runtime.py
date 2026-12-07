@@ -27,6 +27,7 @@ class BluetoothReadiness(unittest.TestCase):
                                           Boolean=bool, DBusException=RuntimeError)
         loader = importlib.machinery.SourceFileLoader('smp', str(ROOT / 'userpatches/overlay/bsp-cli/usr/lib/w132d/bt-smp-ensure'))
         spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
         with patch.dict(sys.modules, dbus=fake_dbus):
             self.smp = importlib.util.module_from_spec(spec)
             loader.exec_module(self.smp)
@@ -71,9 +72,11 @@ class Voice(unittest.TestCase):
         source = ROOT / 'userpatches/overlay/bsp-cli/usr/lib/w132d/ble-remote.py'
         parsed = ast.parse(source.read_text())
         names = {'ICODEC', 'ICOLIB', 'VOICE_WAV_KEEP'}
-        definitions = [node for node in parsed.body if
-                       isinstance(node, ast.FunctionDef) and node.name in {'prune_voice_wavs', 'voice_open'}
-                       or isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in node.targets)]
+        definitions: list[ast.stmt] = [
+            node for node in parsed.body if
+            isinstance(node, ast.FunctionDef) and node.name in {'prune_voice_wavs', 'voice_open'}
+            or isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in node.targets)
+        ]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for index in range(20):

@@ -143,7 +143,7 @@ class Extension(unittest.TestCase):
                 self.assertTrue(all(a != b for a, b in zip(original, changed)))
                 original = changed
 
-    def test_bsp_defers_wireless_restart_after_running_kernel_is_replaced(self):
+    def test_bsp_starts_wireless_on_install_and_defers_changes_on_upgrade(self):
         # Armbian embeds the function body directly in the package postinst.
         definition = self.hook('declare -f w132d_board_postinst')
         body = '\n'.join(definition.splitlines()[2:-1])
@@ -161,26 +161,22 @@ deb-systemd-invoke() {
 }
 ''' + body
         (self.root / 'run/systemd/system').mkdir(parents=True)
-        modules = self.root / 'lib/modules/running-kernel'
-        modules.mkdir(parents=True)
-        builtin = modules / 'modules.builtin'
+        # A same-release kernel rebuild leaves this file present.
+        builtin = self.root / 'lib/modules/running-kernel/modules.builtin'
+        builtin.parent.mkdir(parents=True)
+        builtin.touch()
         other_units = ['w132d-ble-remote.service', 'w132d-ir-keymap.service',
                        'w132d-led-status.service', 'w132d-soft-standby.service']
 
-        for previous, installed, status in (('', False, 0), ('1.0', False, 0),
-                                            ('1.0', True, 0), ('1.0', True, 1)):
-            with self.subTest(previous=previous, installed=installed, status=status):
-                if installed:
-                    builtin.touch()
-                else:
-                    builtin.unlink(missing_ok=True)
+        for previous, wireless_status, expected_status in (('', 0, 0), ('', 1, 1), ('1.0', 1, 0)):
+            with self.subTest(previous=previous, wireless_status=wireless_status):
                 process = subprocess.run(
                     ['bash', '-e', '-c', script, 'postinst', 'configure', previous],
-                    cwd=self.root, env=dict(os.environ, wireless_status=str(status)),
+                    cwd=self.root, env=dict(os.environ, wireless_status=str(wireless_status)),
                     capture_output=True, text=True)
-                self.assertEqual(process.returncode, status, process.stderr)
+                self.assertEqual(process.returncode, expected_status, process.stderr)
                 action = 'try-restart' if previous else 'start'
-                wireless = ['w132d-wireless.service'] if installed or not previous else []
+                wireless = [] if previous else ['w132d-wireless.service']
                 self.assertEqual(process.stdout.splitlines()[-1].split(),
                                  [action, *wireless, *other_units])
 

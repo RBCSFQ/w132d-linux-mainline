@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: MIT
 """Exercise the shared shell/PowerShell transaction without accessing USB."""
-import importlib.util
 import hashlib
 import io
 import json
@@ -13,9 +12,9 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('w132d_flash', ROOT / 'flash/flash.py')
-flash = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(flash)
+sys.path.insert(0, str(ROOT))
+from flash import flash
+
 MASKROM = 'DevNo=1 Vid=0x2207,Pid=0x350c,LocationID=4 Maskrom\n'
 
 
@@ -246,6 +245,7 @@ print('Write LBA from file (100%)', flush=True)
                      "device.run('-u', '-c', sys.argv[2], sys.argv[3], live=True, timeout=5)"
             with subprocess.Popen([sys.executable, '-c', runner, str(ROOT / 'flash/flash.py'), script, str(ack)],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+                assert process.stdout is not None
                 self.assertEqual(process.stdout.readline().strip(), 'Write LBA from file (25%)')
                 ack.touch()
                 output, _ = process.communicate(timeout=10)

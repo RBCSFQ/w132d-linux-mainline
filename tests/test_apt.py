@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: MIT
 """Use real, isolated APT and dpkg databases; never touch host repositories."""
-import copy
 import importlib.machinery
 import importlib.util
 import pwd
@@ -20,6 +19,7 @@ from w132dlib.common import ROOT, PACKAGES, output, read_json, run, sha256, writ
 
 loader = importlib.machinery.SourceFileLoader('channel', str(ROOT / 'userpatches/overlay/bsp-cli/usr/bin/w132d-channel'))
 spec = importlib.util.spec_from_loader('channel', loader)
+assert spec is not None
 channel = importlib.util.module_from_spec(spec)
 loader.exec_module(channel)
 

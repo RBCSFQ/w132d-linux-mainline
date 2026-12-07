@@ -17,6 +17,7 @@ class Infrared(unittest.TestCase):
         loader = importlib.machinery.SourceFileLoader(
             'ir_keymap', str(ROOT / 'userpatches/overlay/bsp-cli/usr/lib/w132d/ir-keymap'))
         spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
         helper = importlib.util.module_from_spec(spec)
         loader.exec_module(helper)
         with tempfile.TemporaryDirectory() as temporary, patch.object(helper.subprocess, 'run') as run:
