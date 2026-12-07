@@ -98,7 +98,15 @@ function w132d_board_postinst() {
 			systemctl daemon-reload || exit 1
 			action=start
 			[[ -z "${2:-}" ]] || action=try-restart
-			deb-systemd-invoke "$action" w132d-wireless.service w132d-ble-remote.service w132d-ir-keymap.service w132d-led-status.service w132d-soft-standby.service || exit 1
+			w132d_runtime_units=(w132d-ble-remote.service w132d-ir-keymap.service w132d-led-status.service w132d-soft-standby.service)
+			# The kernel package can remove the running kernel's module files before reboot.
+			# modules.builtin belongs to the image package even if the directory is left behind.
+			if [[ "$action" == start || -f "/lib/modules/$(uname -r)/modules.builtin" ]]; then
+				w132d_runtime_units=(w132d-wireless.service "${w132d_runtime_units[@]}")
+			else
+				echo "W132D: skipping wireless restart because the running kernel's module files are missing."
+			fi
+			deb-systemd-invoke "$action" "${w132d_runtime_units[@]}" || exit 1
 		fi
 	fi
 }

@@ -143,6 +143,47 @@ class Extension(unittest.TestCase):
                 self.assertTrue(all(a != b for a, b in zip(original, changed)))
                 original = changed
 
+    def test_bsp_defers_wireless_restart_after_running_kernel_is_replaced(self):
+        # Armbian embeds the function body directly in the package postinst.
+        definition = self.hook('declare -f w132d_board_postinst')
+        body = '\n'.join(definition.splitlines()[2:-1])
+        body = body.replace('/run/systemd/system', './run/systemd/system')
+        body = body.replace('/lib/modules/', './lib/modules/')
+        script = r'''
+uname() { printf 'running-kernel\n'; }
+deb-systemd-helper() { :; }
+systemctl() { :; }
+deb-systemd-invoke() {
+    printf '%s\n' "$*"
+    if [[ "$*" == *w132d-wireless.service* ]]; then
+        return "$wireless_status"
+    fi
+}
+''' + body
+        (self.root / 'run/systemd/system').mkdir(parents=True)
+        modules = self.root / 'lib/modules/running-kernel'
+        modules.mkdir(parents=True)
+        builtin = modules / 'modules.builtin'
+        other_units = ['w132d-ble-remote.service', 'w132d-ir-keymap.service',
+                       'w132d-led-status.service', 'w132d-soft-standby.service']
+
+        for previous, installed, status in (('', False, 0), ('1.0', False, 0),
+                                            ('1.0', True, 0), ('1.0', True, 1)):
+            with self.subTest(previous=previous, installed=installed, status=status):
+                if installed:
+                    builtin.touch()
+                else:
+                    builtin.unlink(missing_ok=True)
+                process = subprocess.run(
+                    ['bash', '-e', '-c', script, 'postinst', 'configure', previous],
+                    cwd=self.root, env=dict(os.environ, wireless_status=str(status)),
+                    capture_output=True, text=True)
+                self.assertEqual(process.returncode, status, process.stderr)
+                action = 'try-restart' if previous else 'start'
+                wireless = ['w132d-wireless.service'] if installed or not previous else []
+                self.assertEqual(process.stdout.splitlines()[-1].split(),
+                                 [action, *wireless, *other_units])
+
     @unittest.skipUnless(shutil.which('rsync') and shutil.which('dpkg-deb'), 'BSP packaging tools are required')
     def test_bsp_owns_only_its_board_configuration(self):
         from test_release import make_deb
