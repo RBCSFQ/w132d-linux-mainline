@@ -46,6 +46,6 @@ PHY 采用 Rockchip `develop-6.1` 中 RK3528 的完整分档参数，VOP 为 Esm
 
 UWE5621DS 的 Wi-Fi 和蓝牙通过 `uwe5621ds_bsp_sdio` 共用 SDIO 传输，分别使用 `sprdwl_ng` 和 `sprdbt_tty` 模块。Marlin3E 固件和 W132D 无线校准文件位于 `/lib/firmware/uwe5621ds/`。
 
-Wi-Fi 的 NAPI/GRO 批量接收默认关闭。实机对比时可在 `/etc/modprobe.d/w132d-wifi.conf` 写入 `options sprdwl_ng rx_gro=1` 后重启，并读取 `/sys/module/sprdwl_ng/parameters/rx_gro` 确认本次配置。基线使用 `rx_gro=0`。两组应使用相同的内核、固件和 AP，对比 2.4 GHz 与 5 GHz 的上下行吞吐、负载下延迟和 CPU 占用，并检查蓝牙共存。
+Wi-Fi 的 NAPI/GRO 批量接收默认关闭。如需启用，在 `/etc/modprobe.d/w132d-wifi.conf` 中添加 `options sprdwl_ng rx_gro=1`，然后重启设备。可读取 `/sys/module/sprdwl_ng/parameters/rx_gro` 查看当前状态。
 
 驱动与固件来源见 [SOURCES.json](../userpatches/extensions/w132d/drivers/SOURCES.json) 和 [config/sources.json](../config/sources.json)。
