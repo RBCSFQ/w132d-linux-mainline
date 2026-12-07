@@ -121,7 +121,8 @@
 	bus-width = <4>;
 	cap-sdio-irq;
 	non-removable;
-	max-frequency = <50000000>;
+	sd-uhs-sdr104;
+	max-frequency = <200000000>;
 	status = "okay";
 };
 
