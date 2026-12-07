@@ -78,8 +78,8 @@ void debug_ts_show(struct seq_file *s, enum debug_ts_index index)
 			avr_cnt++;
 		}
 	}
-	seq_printf(s, "\n%s average time(us): %d\n",
-			ts_index2str(index), avr_time/avr_cnt);
+	seq_printf(s, "\n%s average time(us): %u\n",
+		   ts_index2str(index), avr_cnt ? avr_time / avr_cnt : 0);
 	seq_printf(s, "%s max time(us): %d\n",
 			ts_index2str(index), ts->max_ts);
 }

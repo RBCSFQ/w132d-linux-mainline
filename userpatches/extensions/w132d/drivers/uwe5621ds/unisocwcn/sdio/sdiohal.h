@@ -375,6 +375,7 @@ struct sdiohal_data_t {
 
 	struct wakeup_source *scan_ws;
 	struct completion scan_done;
+	int scan_result;
 	struct completion remove_done;
 	unsigned int sdio_int_reg;
 #if SDIO_DUMP_CHANNEL_DATA
@@ -457,8 +458,8 @@ void sdiohal_tx_find_data_list(struct sdiohal_list_t *data_list);
 int sdiohal_tx_list_denq(struct sdiohal_list_t *data_list);
 int sdiohal_rx_list_free(struct mbuf_t *mbuf_head,
 			 struct mbuf_t *mbuf_tail, int num);
-struct sdiohal_list_t *sdiohal_get_rx_mbuf_list(int num);
-struct sdiohal_list_t *sdiohal_get_rx_mbuf_node(int num);
+int sdiohal_get_rx_mbuf_list(struct sdiohal_list_t *list, int num);
+int sdiohal_get_rx_mbuf_node(struct sdiohal_list_t *list, int num);
 int sdiohal_rx_list_dispatch(void);
 struct sdiohal_list_t *sdiohal_get_rx_channel_list(int channel);
 void *sdiohal_get_rx_free_buf(unsigned int *alloc_size);
@@ -526,6 +527,7 @@ int sdiohal_runtime_put(void);
 void sdiohal_register_scan_notify(void *func);
 int sdiohal_scan_card(void);
 void sdiohal_remove_card(void);
+int sdiohal_hw_reset_card(void);
 
 #ifdef SDIO_RESET_DEBUG
 /* Some custome platform not export sdio_reset_comm symbol. */

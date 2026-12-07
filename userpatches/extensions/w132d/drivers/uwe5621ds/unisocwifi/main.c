@@ -57,15 +57,54 @@ static void str2mac(const char *mac_addr, u8 *mac)
 	mac[5] = m[5];
 }
 
+bool sprdwl_rx_gro;
+module_param_named(rx_gro, sprdwl_rx_gro, bool, 0444);
+MODULE_PARM_DESC(rx_gro, "Enable batched SDIO Wi-Fi receive with NAPI/GRO");
+
+#define SPRDWL_RX_GRO_MAX_QUEUED	(4 * NAPI_POLL_WEIGHT)
+
+static int sprdwl_rx_gro_poll(struct napi_struct *napi, int budget)
+{
+	struct sprdwl_vif *vif = container_of(napi, struct sprdwl_vif, rx_napi);
+	struct sk_buff *skb;
+	int done = 0;
+
+	while (done < budget && (skb = skb_dequeue(&vif->rx_gro_queue))) {
+		napi_gro_receive(napi, skb);
+		done++;
+	}
+
+	if (done < budget)
+		napi_complete_done(napi, done);
+
+	return done;
+}
+
+static void sprdwl_rx_gro_enqueue(struct sprdwl_vif *vif, struct sk_buff *skb)
+{
+	struct sk_buff_head *queue = &vif->rx_gro_queue;
+
+	spin_lock(&queue->lock);
+	if (!vif->rx_napi_enabled ||
+	    skb_queue_len(queue) >= SPRDWL_RX_GRO_MAX_QUEUED) {
+		vif->ndev->stats.rx_dropped++;
+		spin_unlock(&queue->lock);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+
+	__skb_queue_tail(queue, skb);
+	if (skb_queue_len(queue) == 1)
+		napi_schedule(&vif->rx_napi);
+	spin_unlock(&queue->lock);
+}
+
 void sprdwl_netif_rx(struct sk_buff *skb, struct net_device *ndev)
 {
-	struct sprdwl_vif *vif;
-	struct sprdwl_intf *intf;
-	struct sprdwl_rx_if *rx_if = NULL;
-
-	vif = netdev_priv(ndev);
-	intf = (struct sprdwl_intf *)(vif->priv->hw_priv);
-	rx_if = (struct sprdwl_rx_if *)intf->sprdwl_rx;
+	struct sprdwl_vif *vif = netdev_priv(ndev);
+#if defined(MORE_DEBUG)
+	struct sprdwl_intf *intf = vif->priv->hw_priv;
+#endif
 
 	wl_hex_dump(L_DBG, "RX packet: ", DUMP_PREFIX_OFFSET,
 			     16, 1, skb->data, skb->len, 0);
@@ -78,21 +117,18 @@ void sprdwl_netif_rx(struct sk_buff *skb, struct net_device *ndev)
 	ndev->stats.rx_packets++;
 	ndev->stats.rx_bytes += skb->len;
 #if defined(MORE_DEBUG)
-		intf->stats.rx_packets++;
-		intf->stats.rx_bytes += skb->len;
-		if (skb->pkt_type == PACKET_MULTICAST)
-			intf->stats.rx_multicast++;
+	intf->stats.rx_packets++;
+	intf->stats.rx_bytes += skb->len;
+	if (skb->pkt_type == PACKET_MULTICAST)
+		intf->stats.rx_multicast++;
 #endif
 
-#ifndef RX_NAPI
-/*to ensure data handled in netif in order*/
 	local_bh_disable();
-	netif_receive_skb(skb);
+	if (sprdwl_sdio_rx_gro(vif->priv))
+		sprdwl_rx_gro_enqueue(vif, skb);
+	else
+		netif_receive_skb(skb);
 	local_bh_enable();
-#else
-	skb_orphan(skb);
-	napi_gro_receive(&rx_if->napi_rx, skb);
-#endif
 }
 
 void sprdwl_stop_net(struct sprdwl_vif *vif)
@@ -200,6 +236,7 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	u8 *data_temp;
 	struct sprdwl_eap_hdr *eap_temp;
 	struct sprdwl_intf *intf;
+	unsigned int tx_bytes;
 
 	intf = (struct sprdwl_intf *)vif->priv->hw_priv;
 
@@ -221,9 +258,11 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	eap_temp = (struct sprdwl_eap_hdr *)data_temp;
 	if (vif->mode == SPRDWL_MODE_P2P_GO &&
 		skb->protocol == cpu_to_be16(ETH_P_PAE) &&
+		skb->len >= ETH_HLEN + offsetofend(struct sprdwl_eap_hdr, code) &&
 		eap_temp->type == EAP_PACKET_TYPE &&
 		eap_temp->code == EAP_FAILURE_CODE) {
-		sprdwl_xmit_data2cmd(skb, ndev);
+		if (sprdwl_xmit_data2cmd(skb, ndev) == -EAGAIN)
+			return NETDEV_TX_BUSY;
 		return NETDEV_TX_OK;
 	}
 
@@ -289,6 +328,9 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		return NETDEV_TX_OK;
 	}
 #endif
+	tx_bytes = skb->len;
+	wl_hex_dump(L_DBG, "TX packet: ", DUMP_PREFIX_OFFSET,
+		     16, 1, skb->data, tx_bytes, 0);
 	ret = sprdwl_send_data(vif, msg, skb, 0);
 	if (ret) {
 		wl_ndev_log(L_ERR, ndev, "%s drop msg due to TX Err\n", __func__);
@@ -300,16 +342,13 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		return NETDEV_TX_OK;
 	}
 
-	vif->ndev->stats.tx_bytes += skb->len;
+	vif->ndev->stats.tx_bytes += tx_bytes;
 	vif->ndev->stats.tx_packets++;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 7, 0)
 	ndev->trans_start = jiffies;
 #else
 	netif_trans_update(vif->ndev);
 #endif
-	wl_hex_dump(L_DBG, "TX packet: ", DUMP_PREFIX_OFFSET,
-			     16, 1, skb->data, skb->len, 0);
-
 out:
 	return NETDEV_TX_OK;
 }
@@ -317,25 +356,49 @@ out:
 static int sprdwl_init(struct net_device *ndev)
 {
 	struct sprdwl_vif *vif = netdev_priv(ndev);
+	int ret;
 
-	/* initialize firmware */
-	return sprdwl_init_fw(vif);
+	ret = sprdwl_init_fw(vif);
+	if (ret)
+		return ret;
+
+	if (sprdwl_sdio_rx_gro(vif->priv)) {
+		skb_queue_head_init(&vif->rx_gro_queue);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+		netif_napi_add(ndev, &vif->rx_napi, sprdwl_rx_gro_poll);
+#else
+		netif_napi_add(ndev, &vif->rx_napi, sprdwl_rx_gro_poll,
+			      NAPI_POLL_WEIGHT);
+#endif
+	}
+
+	return 0;
 }
 
 static void sprdwl_uninit(struct net_device *ndev)
 {
 	struct sprdwl_vif *vif = netdev_priv(ndev);
 
+	if (sprdwl_sdio_rx_gro(vif->priv))
+		netif_napi_del(&vif->rx_napi);
 	sprdwl_uninit_fw(vif);
 }
 
 static int sprdwl_open(struct net_device *ndev)
 {
+	struct sprdwl_vif *vif = netdev_priv(ndev);
+
 	wl_ndev_log(L_DBG, ndev, "%s\n", __func__);
 #ifdef DFS_MASTER
 	netif_carrier_off(ndev);
 #endif
 
+	if (sprdwl_sdio_rx_gro(vif->priv)) {
+		napi_enable(&vif->rx_napi);
+		spin_lock_bh(&vif->rx_gro_queue.lock);
+		vif->rx_napi_enabled = true;
+		spin_unlock_bh(&vif->rx_gro_queue.lock);
+	}
 	netif_start_queue(ndev);
 
 	return 0;
@@ -347,9 +410,17 @@ static int sprdwl_close(struct net_device *ndev)
 
 	wl_ndev_log(L_DBG, ndev, "%s\n", __func__);
 
+	netif_stop_queue(ndev);
+	if (sprdwl_sdio_rx_gro(vif->priv)) {
+		/* Block new enqueues before disabling and draining NAPI. */
+		spin_lock_bh(&vif->rx_gro_queue.lock);
+		vif->rx_napi_enabled = false;
+		spin_unlock_bh(&vif->rx_gro_queue.lock);
+		napi_disable(&vif->rx_napi);
+		skb_queue_purge(&vif->rx_gro_queue);
+	}
 	sprdwl_scan_done(vif, true);
 	sprdwl_sched_scan_done(vif, true);
-	netif_stop_queue(ndev);
 	if (netif_carrier_ok(ndev))
 		netif_carrier_off(ndev);
 
@@ -834,83 +905,60 @@ static int __maybe_unused sprdwl_ioctl(struct net_device *ndev, struct ifreq *re
 	return 0;
 }
 
-static bool mc_address_changed(struct net_device *ndev)
+/* The firmware filter only takes IPv4 (01:00:5e:00-7f) and IPv6 (33:33)
+ * multicast addresses. Others, e.g. the 01:80:c2 addresses systemd-networkd
+ * joins for LLDP, must be skipped instead of aborting the whole update.
+ */
+static bool sprdwl_is_ip_mc_addr(const u8 *addr)
 {
-	struct sprdwl_vif *vif = netdev_priv(ndev);
-	struct netdev_hw_addr *ha;
-	u8 mc_count, index;
-	u8 *mac_addr;
-	bool found;
-
-	mc_count = netdev_mc_count(ndev);
-
-	if (mc_count != vif->mc_filter->mac_num)
-		return true;
-
-	mac_addr = vif->mc_filter->mac_addr;
-	netdev_for_each_mc_addr(ha, ndev) {
-		found = false;
-		for (index = 0; index < vif->mc_filter->mac_num; index++) {
-			if (!memcmp(ha->addr, mac_addr, ETH_ALEN)) {
-				found = true;
-				break;
-			}
-			mac_addr += ETH_ALEN;
-		}
-
-		if (!found)
-			return true;
-	}
-	return false;
+	return (addr[0] == 0x33 && addr[1] == 0x33) ||
+	       (addr[0] == 0x01 && addr[1] == 0x00 &&
+		addr[2] == 0x5e && addr[3] <= 0x7f);
 }
 
-#define SPRDWL_RX_MODE_MULTICAST	1
+static unsigned int sprdwl_ip_mc_count(struct net_device *ndev)
+{
+	struct netdev_hw_addr *ha;
+	unsigned int count = 0;
+
+	netdev_for_each_mc_addr(ha, ndev)
+		if (sprdwl_is_ip_mc_addr(ha->addr))
+			count++;
+
+	return count;
+}
+
 static void sprdwl_set_multicast(struct net_device *ndev)
 {
 	struct sprdwl_vif *vif = netdev_priv(ndev);
 	struct sprdwl_priv *priv = vif->priv;
+	struct sprdwl_mc_filter *filter;
 	struct sprdwl_work *work;
 	struct netdev_hw_addr *ha;
-	u8 mc_count;
-	u8 *mac_addr;
+	unsigned int count = 0;
 
-	mc_count = netdev_mc_count(ndev);
-	wl_ndev_log(L_DBG, ndev, "%s multicast address num: %d\n", __func__, mc_count);
-	if (mc_count > priv->max_mc_mac_addrs)
+	if (!(priv->fw_capa & SPRDWL_CAPA_MC_FILTER))
+		return;
+	if (ndev->flags & IFF_MULTICAST)
+		count = sprdwl_ip_mc_count(ndev);
+	if (count > priv->max_mc_mac_addrs)
 		return;
 
-	vif->mc_filter->mc_change = false;
-	if ((ndev->flags & IFF_MULTICAST) && (mc_address_changed(ndev))) {
-		mac_addr = vif->mc_filter->mac_addr;
-		netdev_for_each_mc_addr(ha, ndev) {
-			wl_ndev_log(L_DBG, ndev, "%s set mac: %pM\n", __func__,
-				    ha->addr);
-			if ((ha->addr[0] != 0x33 || ha->addr[1] != 0x33) &&
-			    (ha->addr[0] != 0x01 || ha->addr[1] != 0x00 ||
-			     ha->addr[2] != 0x5e || ha->addr[3] > 0x7f)) {
-				wl_ndev_log(L_INFO, ndev, "%s invalid addr\n",
-					    __func__);
-				return;
-			}
-			ether_addr_copy(mac_addr, ha->addr);
-			mac_addr += ETH_ALEN;
-		}
-		vif->mc_filter->mac_num = mc_count;
-		vif->mc_filter->mc_change = true;
-	} else if (!(ndev->flags & IFF_MULTICAST) && vif->mc_filter->mac_num) {
-		vif->mc_filter->mac_num = 0;
-		vif->mc_filter->mc_change = true;
-	}
-
-	work = sprdwl_alloc_work(0);
+	work = sprdwl_alloc_work(struct_size(filter, addresses, count));
 	if (!work) {
 		wl_ndev_log(L_ERR, ndev, "%s out of memory\n", __func__);
 		return;
 	}
+	filter = (void *)work->data;
+	if (count) {
+		netdev_for_each_mc_addr(ha, ndev)
+			if (sprdwl_is_ip_mc_addr(ha->addr))
+				ether_addr_copy(filter->addresses[filter->count++],
+						ha->addr);
+	}
 	work->vif = vif;
 	work->id = SPRDWL_WORK_MC_FILTER;
-	vif->mc_filter->subtype = SPRDWL_RX_MODE_MULTICAST;
-	sprdwl_queue_work(vif->priv, work);
+	sprdwl_queue_work(priv, work);
 }
 
 static int sprdwl_set_mac(struct net_device *dev, void *addr)
@@ -953,7 +1001,7 @@ static int sprdwl_set_mac(struct net_device *dev, void *addr)
 	return 0;
 }
 
-static struct net_device_ops sprdwl_netdev_ops = {
+static const struct net_device_ops sprdwl_netdev_ops = {
 	.ndo_init = sprdwl_init,
 	.ndo_uninit = sprdwl_uninit,
 	.ndo_open = sprdwl_open,
@@ -965,6 +1013,7 @@ static struct net_device_ops sprdwl_netdev_ops = {
 	.ndo_do_ioctl = sprdwl_ioctl,
 #endif
 	.ndo_set_mac_address = sprdwl_set_mac,
+	.ndo_set_rx_mode = sprdwl_set_multicast,
 };
 
 static int sprdwl_inetaddr_event(struct notifier_block *this,
@@ -1291,6 +1340,8 @@ static void sprdwl_init_vif(struct sprdwl_priv *priv, struct sprdwl_vif *vif,
 
 	strcpy(vif->name, name);
 	vif->priv = priv;
+	refcount_set(&vif->ref, 1);
+	init_completion(&vif->refs_drained);
 	vif->sm_state = SPRDWL_DISCONNECTED;
 #ifdef ACS_SUPPORT
 	/* Init ACS */
@@ -1301,40 +1352,24 @@ static void sprdwl_init_vif(struct sprdwl_priv *priv, struct sprdwl_vif *vif,
 
 static void sprdwl_deinit_vif(struct sprdwl_vif *vif)
 {
+	sprdwl_cancel_vif_work(vif->priv, vif);
+	/* Lookups and queued work are blocked. Wait for active users. */
+	sprdwl_put_vif(vif);
+	wait_for_completion(&vif->refs_drained);
+
 	sprdwl_scan_done(vif, true);
 	sprdwl_sched_scan_done(vif, true);
-	/* We have to clear all the work which
-	 * is belong to the vif we are going to remove.
+	/*
+	 * Report the connection as gone before the interface is removed.
+	 * The firmware's disconnect event will not arrive any more, and
+	 * cfg80211 warns about a station interface that still has a BSS
+	 * (_cfg80211_unregister_wdev).
 	 */
-#ifdef SYNC_DISCONNECT
-	if (vif->sm_state == SPRDWL_CONNECTING ||
-	    vif->sm_state == SPRDWL_CONNECTED  ||
-	    vif->sm_state == SPRDWL_DISCONNECTING)
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0)
-		cfg80211_disconnected(vif->ndev, 3,
-		NULL, 0, false, GFP_KERNEL);
-#else
-		cfg80211_disconnected(vif->ndev, 3,
-		NULL, 0, GFP_KERNEL);
-#endif
-#endif
-	sprdwl_cancle_work(vif->priv, vif);
-
-	if (vif->ref > 0) {
-		int cnt = 0;
-		unsigned long timeout = jiffies + msecs_to_jiffies(1000);
-
-		do {
-			usleep_range(2000, 2500);
-			cnt++;
-			if (time_after(jiffies, timeout)) {
-				wl_ndev_log(L_ERR, vif->ndev, "%s timeout cnt %d\n",
-					   __func__, cnt);
-				break;
-			}
-		} while (vif->ref > 0);
-		wl_ndev_log(L_DBG, vif->ndev, "cnt %d\n", cnt);
-	}
+	if (vif->ndev &&
+	    (vif->sm_state == SPRDWL_CONNECTING ||
+	     vif->sm_state == SPRDWL_CONNECTED ||
+	     vif->sm_state == SPRDWL_DISCONNECTING))
+		sprdwl_report_disconnection(vif, WLAN_REASON_DEAUTH_LEAVING);
 }
 
 #ifndef CONFIG_P2P_INTF
@@ -1369,13 +1404,13 @@ static void sprdwl_unregister_wdev(struct sprdwl_vif *vif)
 {
 	wl_info("iface '%s' deleted\n", vif->name);
 
+	sprdwl_deinit_vif(vif);
 	cfg80211_unregister_wdev(&vif->wdev);
 	/* cfg80211_unregister_wdev use list_del_rcu to delete wdev,
 	 * so we can not free vif immediately, must wait until an
 	 * RCU grace period has elapsed.
 	 */
 	synchronize_rcu();
-	sprdwl_deinit_vif(vif);
 	kfree(vif);
 }
 
@@ -1413,21 +1448,9 @@ static struct sprdwl_vif *sprdwl_register_netdev(struct sprdwl_priv *priv,
 
 	/* initialize ndev stuff */
 	ndev->ieee80211_ptr = wdev;
-	if (priv->fw_capa & SPRDWL_CAPA_MC_FILTER) {
-		wl_info("\tMulticast Filter supported\n");
-		vif->mc_filter =
-		    kzalloc(sizeof(struct sprdwl_mc_filter) +
-			    priv->max_mc_mac_addrs * ETH_ALEN, GFP_KERNEL);
-		if (!vif->mc_filter) {
-			ret = -ENOMEM;
-			goto err;
-		}
-
-		sprdwl_netdev_ops.ndo_set_rx_mode = sprdwl_set_multicast;
-	}
 	ndev->netdev_ops = &sprdwl_netdev_ops;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
-	ndev->priv_destructor = free_netdev;
+	ndev->needs_free_netdev = true;
 #else
 	ndev->destructor = free_netdev;
 #endif
@@ -1437,9 +1460,6 @@ static struct sprdwl_vif *sprdwl_register_netdev(struct sprdwl_priv *priv,
 	ndev->features |= NETIF_F_CSUM_MASK;
 #else
 	ndev->features |= NETIF_F_ALL_CSUM;
-#endif
-#ifdef RX_NAPI
-	ndev->features |= NETIF_F_GRO;
 #endif
 	ndev->features |= NETIF_F_SG;
 	SET_NETDEV_DEV(ndev, wiphy_dev(priv->wiphy));
@@ -1453,7 +1473,11 @@ static struct sprdwl_vif *sprdwl_register_netdev(struct sprdwl_priv *priv,
 #endif
 
 	/* register new Ethernet interface */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	ret = cfg80211_register_netdevice(ndev);
+#else
 	ret = register_netdevice(ndev);
+#endif
 	if (ret) {
 		wl_ndev_log(L_ERR, ndev, "failed to regitster netdev(%d)!\n", ret);
 		goto err;
@@ -1472,10 +1496,12 @@ static void sprdwl_unregister_netdev(struct sprdwl_vif *vif)
 {
 	wl_info("iface '%s' deleted\n", vif->ndev->name);
 
-	if (vif->priv->fw_capa & SPRDWL_CAPA_MC_FILTER)
-		kfree(vif->mc_filter);
 	sprdwl_deinit_vif(vif);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	cfg80211_unregister_netdevice(vif->ndev);
+#else
 	unregister_netdevice(vif->ndev);
+#endif
 }
 
 struct wireless_dev *sprdwl_add_iface(struct sprdwl_priv *priv,
@@ -1512,7 +1538,7 @@ struct wireless_dev *sprdwl_add_iface(struct sprdwl_priv *priv,
 	return &vif->wdev;
 }
 
-int sprdwl_del_iface(struct sprdwl_priv *priv, struct sprdwl_vif *vif)
+void sprdwl_del_iface(struct sprdwl_vif *vif)
 {
 #ifdef DFS_MASTER
 	sprdwl_deinit_dfs_master(vif);
@@ -1521,27 +1547,38 @@ int sprdwl_del_iface(struct sprdwl_priv *priv, struct sprdwl_vif *vif)
 		sprdwl_unregister_wdev(vif);
 	else
 		sprdwl_unregister_netdev(vif);
-
-	return 0;
 }
 
 static void sprdwl_del_all_ifaces(struct sprdwl_priv *priv)
 {
 	struct sprdwl_vif *vif;
 
-next_intf:
-	spin_lock_bh(&priv->list_lock);
-	list_for_each_entry_reverse(vif, &priv->vif_list, vif_node) {
+	rtnl_lock();
+	for (;;) {
+		spin_lock_bh(&priv->list_lock);
+		if (list_empty(&priv->vif_list)) {
+			spin_unlock_bh(&priv->list_lock);
+			break;
+		}
+		vif = list_last_entry(&priv->vif_list, struct sprdwl_vif,
+				      vif_node);
+		spin_unlock_bh(&priv->list_lock);
+
+		/* NETDEV_GOING_DOWN takes the wiphy lock. */
+		if (vif->ndev)
+			dev_close(vif->ndev);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+		wiphy_lock(priv->wiphy);
+#endif
+		spin_lock_bh(&priv->list_lock);
 		list_del(&vif->vif_node);
 		spin_unlock_bh(&priv->list_lock);
-		rtnl_lock();
-		sprdwl_del_iface(priv, vif);
-		rtnl_unlock();
-		goto next_intf;
+		sprdwl_del_iface(vif);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+		wiphy_unlock(priv->wiphy);
+#endif
 	}
-
-	spin_unlock_bh(&priv->list_lock);
-
+	rtnl_unlock();
 }
 
 static void sprdwl_init_debugfs(struct sprdwl_priv *priv)
@@ -1557,7 +1594,6 @@ static void sprdwl_init_debugfs(struct sprdwl_priv *priv)
 
 int sprdwl_core_init(struct device *dev, struct sprdwl_priv *priv)
 {
-	u8 *efuse_mac_addr = NULL;
 	struct wiphy *wiphy = priv->wiphy;
 	struct wireless_dev *wdev;
 	int ret;
@@ -1582,30 +1618,23 @@ int sprdwl_core_init(struct device *dev, struct sprdwl_priv *priv)
 	}
 	sprdwl_init_debugfs(priv);
 
-	if (is_valid_ether_addr(priv->mac_addr))
-		efuse_mac_addr = priv->mac_addr;
 	rtnl_lock();
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	wiphy_lock(wiphy);
+#endif
 	wdev = sprdwl_add_iface(priv, "wlan%d", NL80211_IFTYPE_STATION, NULL);
-	rtnl_unlock();
-	if (IS_ERR(wdev)) {
-		ret = PTR_ERR(wdev);
-		goto err_wiphy;
-	}
-
 #ifdef CONFIG_P2P_INTF
-	rtnl_lock();
-	wdev = sprdwl_add_iface(priv, "p2p%d", NL80211_IFTYPE_P2P_DEVICE, NULL);
+	if (!IS_ERR(wdev))
+		wdev = sprdwl_add_iface(priv, "p2p%d", NL80211_IFTYPE_P2P_DEVICE, NULL);
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	wiphy_unlock(wiphy);
+#endif
 	rtnl_unlock();
 	if (IS_ERR(wdev)) {
 		ret = PTR_ERR(wdev);
 		goto err_ifaces;
 	}
-#endif
-
-#ifdef RX_NAPI
-	sprdwl_rx_napi_init(wdev->netdev,
-			    ((struct sprdwl_intf *)priv->hw_priv));
-#endif
 
 	qos_enable(1);
 	sprdwl_init_npi();
@@ -1633,11 +1662,8 @@ err_inet:
 err_npi:
 	sprdwl_deinit_npi();
 	qos_enable(0);
-#ifdef CONFIG_P2P_INTF
 err_ifaces:
-#endif
 	sprdwl_del_all_ifaces(priv);
-err_wiphy:
 	wiphy_unregister(wiphy);
 err_vendor:
 	sprdwl_vendor_deinit(wiphy);
@@ -1673,17 +1699,3 @@ int sprdwl_core_deinit(struct sprdwl_priv *priv)
 unsigned int wfa_cap;
 module_param(wfa_cap, uint, 0000);
 MODULE_PARM_DESC(wfa_cap, "set capability for WFA test");
-
-unsigned int tcp_ack_drop_cnt = SPRDWL_TCP_ACK_DROP_CNT;
-/* Maybe you need S_IRUGO | S_IWUSR for debug */
-module_param(tcp_ack_drop_cnt, uint, 0000);
-MODULE_PARM_DESC(tcp_ack_drop_cnt, "valid values: [1, 13]");
-
-#ifdef TCP_ACK_DROP_SUPPORT
-unsigned int tcp_ack_drop_enable = 1;
-module_param(tcp_ack_drop_enable, uint, 0000);
-MODULE_PARM_DESC(tcp_ack_drop_enable, "valid values: [0, 1]");
-#else
-const unsigned int tcp_ack_drop_enable;
-#endif
-

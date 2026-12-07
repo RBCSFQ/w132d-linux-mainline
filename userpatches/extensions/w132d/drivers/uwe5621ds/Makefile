@@ -8,5 +8,5 @@ UNISOCWCN_DIR := $(shell cd $(src)/unisocwcn/ && /bin/pwd)
 UNISOC_BSP_INCLUDE := $(UNISOCWCN_DIR)/include
 export UNISOC_BSP_INCLUDE
 
-UNISOC_FW_PATH_CONFIG := "/lib/firmware/uwe5622/"
+UNISOC_FW_PATH_CONFIG := "/lib/firmware/uwe5621ds/"
 export UNISOC_FW_PATH_CONFIG

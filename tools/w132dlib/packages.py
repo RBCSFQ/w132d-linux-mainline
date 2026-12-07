@@ -16,7 +16,7 @@ MODULES = (
     "snd-soc-rk3528",
     "snd-soc-es7202",
     "sprdwl_ng",
-    "uwe5622_bsp_sdio",
+    "uwe5621ds_bsp_sdio",
     "sprdbt_tty",
     "rockchip-vdec",
     "lima",
@@ -156,7 +156,7 @@ def check_dtb(path):
         (
             "/uwe-bsp",
             "unisoc,btwf-file-name",
-        ): "/lib/firmware/uwe5622/wcnmodem-marlin3e.bin",
+        ): "/lib/firmware/uwe5621ds/wcnmodem-marlin3e.bin",
     }
     for (node, prop), value in expected.items():
         require(
@@ -264,7 +264,7 @@ def verify(directory, lock, full=False):
         )
         if full:
             check_board_overlay(tree)
-            firmware = tree / "usr/lib/firmware/uwe5622/wcnmodem-marlin3e.bin"
+            firmware = tree / "usr/lib/firmware/uwe5621ds/wcnmodem-marlin3e.bin"
             require(
                 firmware.exists()
                 and sha256(firmware) == lock["blobs"]["wcn"]["sha256"],

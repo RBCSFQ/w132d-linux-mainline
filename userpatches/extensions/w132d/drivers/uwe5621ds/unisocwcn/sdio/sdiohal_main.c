@@ -22,6 +22,7 @@
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/of_device.h>
+#include <linux/sched/task.h>
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 #include <linux/gpio/consumer.h>
@@ -1207,6 +1208,30 @@ static int sdiohal_enable_slave_irq(void)
 	return 0;
 }
 
+/* The caller holds the SDIO host. */
+static int sdiohal_enable_func_locked(struct sdio_func *func)
+{
+	unsigned int block_size = SDIOHAL_BLK_SIZE;
+	int ret;
+
+	ret = sdio_enable_func(func);
+	if (ret)
+		return ret;
+
+	ret = sdio_set_block_size(func, block_size);
+	if (ret) {
+		int disable_ret = sdio_disable_func(func);
+
+		if (disable_ret)
+			sdiohal_err("failed to disable func %u: %d\n",
+				    func->num, disable_ret);
+		return ret;
+	}
+
+	func->max_blksize = block_size;
+	return 0;
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 static int sdiohal_host_irq_init(struct gpio_desc *desc)
 #else
@@ -1231,8 +1256,8 @@ static int sdiohal_host_irq_init(unsigned int irq_gpio_num)
 		     "low" : "high"));
 #else
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
-	if (IS_ERR_OR_NULL(desc))
-		return ret;
+	if (!desc)
+		return -EINVAL;
 
 	ret = gpiod_direction_input(desc);
 	if (ret < 0) {
@@ -1240,11 +1265,15 @@ static int sdiohal_host_irq_init(unsigned int irq_gpio_num)
 		return ret;
 	}
 
-	p_data->irq_num = gpiod_to_irq(desc);
-	p_data->irq_trigger_type = IRQF_TRIGGER_HIGH;
-#else
-	if (irq_gpio_num == 0)
+	ret = gpiod_to_irq(desc);
+	if (ret < 0)
 		return ret;
+	p_data->irq_num = ret;
+	p_data->irq_trigger_type = IRQF_TRIGGER_HIGH;
+	ret = 0;
+#else
+	if (!gpio_is_valid(irq_gpio_num))
+		return -EINVAL;
 
 	ret = gpio_request(irq_gpio_num, "sdiohal_gpio");
 	if (ret < 0) {
@@ -1253,13 +1282,15 @@ static int sdiohal_host_irq_init(unsigned int irq_gpio_num)
 	}
 
 	ret = gpio_direction_input(irq_gpio_num);
-	if (ret < 0) {
-		sdiohal_err("gpio:%d input set fail!!!", irq_gpio_num);
-		return ret;
+	if (!ret) {
+		ret = gpio_to_irq(irq_gpio_num);
+		if (ret >= 0) {
+			p_data->irq_num = ret;
+			p_data->irq_trigger_type = IRQF_TRIGGER_HIGH;
+			return 0;
+		}
 	}
-
-	p_data->irq_num = gpio_to_irq(irq_gpio_num);
-	p_data->irq_trigger_type = IRQF_TRIGGER_HIGH;
+	gpio_free(irq_gpio_num);
 #endif
 #endif
 
@@ -1280,6 +1311,8 @@ static int sdiohal_get_dev_func(struct sdio_func *func)
 	if (func->num == 1) {
 		p_data->sdio_func[FUNC_0] = kmemdup(func, sizeof(*func),
 							 GFP_KERNEL);
+		if (!p_data->sdio_func[FUNC_0])
+			return -ENOMEM;
 		p_data->sdio_func[FUNC_0]->num = 0;
 		p_data->sdio_func[FUNC_0]->max_blksize = SDIOHAL_BLK_SIZE;
 	}
@@ -1289,7 +1322,7 @@ static int sdiohal_get_dev_func(struct sdio_func *func)
 	return 0;
 }
 
-#ifdef CONFIG_WCN_PARSE_DTS
+#if defined(CONFIG_WCN_PARSE_DTS) && !defined(CONFIG_RK_BOARD) && !defined(CONFIG_AW_BOARD)
 static struct mmc_host *sdiohal_dev_get_host(struct device_node *np_node)
 {
 	void *drv_data;
@@ -1303,6 +1336,7 @@ static struct mmc_host *sdiohal_dev_get_host(struct device_node *np_node)
 	}
 
 	drv_data = platform_get_drvdata(pdev);
+	put_device(&pdev->dev);
 	if (drv_data == NULL) {
 		sdiohal_err("sdio dev get drv data failed!!!");
 		return NULL;
@@ -1325,7 +1359,9 @@ static int sdiohal_parse_dt(void)
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
 #ifdef CONFIG_WCN_PARSE_DTS
 	struct device_node *np;
+#if !defined(CONFIG_RK_BOARD) && !defined(CONFIG_AW_BOARD)
 	struct device_node *sdio_node;
+#endif
 
 	np = of_find_node_by_name(NULL, "uwe-bsp");
 	if (!np) {
@@ -1380,8 +1416,11 @@ static int sdiohal_parse_dt(void)
 				of_fwnode_handle(np), "sdio-ext-int-gpio", 0,
 				GPIOD_IN, "sdiohal-ext-irq");
 			if (IS_ERR(p_data->gpio_num)) {
-				sdiohal_err("can not get sdio int gpio\n");
+				int ret = PTR_ERR(p_data->gpio_num);
+
 				p_data->gpio_num = NULL;
+				of_node_put(np);
+				return ret;
 			}
 #else
 			p_data->gpio_num =
@@ -1431,21 +1470,22 @@ static int sdiohal_parse_dt(void)
 #endif
 
 #ifdef CONFIG_WCN_PARSE_DTS
+#if !defined(CONFIG_RK_BOARD) && !defined(CONFIG_AW_BOARD)
 	sdio_node = of_parse_phandle(np, "sdhci-name", 0);
-	if (sdio_node == NULL)
-		sdiohal_info("not config sdio host node.");
-
-#if (defined(CONFIG_RK_BOARD) || defined(CONFIG_AW_BOARD))
-	/* will get host at sdiohal_probe */
-	return 0;
-#endif
-
+	of_node_put(np);
+	if (!sdio_node)
+		return -ENODEV;
 	p_data->sdio_dev_host = sdiohal_dev_get_host(sdio_node);
+	of_node_put(sdio_node);
 	if (p_data->sdio_dev_host == NULL) {
 		sdiohal_err("get host failed!!!");
-		return -1;
+		return -ENODEV;
 	}
 	sdiohal_info("get host ok!!!");
+#else
+	/* The SDIO probe supplies the host on these boards. */
+	of_node_put(np);
+#endif
 #endif /* end of CONFIG_WCN_PARSE_DTS */
 
 	return 0;
@@ -1627,10 +1667,7 @@ static int sdiohal_resume(struct device *dev)
 	if (!p_data->pwrseq) {
 		/* Enable Function 1 */
 		sdio_claim_host(p_data->sdio_func[FUNC_1]);
-		ret = sdio_enable_func(p_data->sdio_func[FUNC_1]);
-		sdio_set_block_size(p_data->sdio_func[FUNC_1],
-				    SDIOHAL_BLK_SIZE);
-		p_data->sdio_func[FUNC_1]->max_blksize = SDIOHAL_BLK_SIZE;
+		ret = sdiohal_enable_func_locked(p_data->sdio_func[FUNC_1]);
 		sdio_release_host(p_data->sdio_func[FUNC_1]);
 		if (ret < 0) {
 			sdiohal_err("enable func1 err!!! ret is %d\n", ret);
@@ -1773,9 +1810,7 @@ int sdiohal_runtime_get(void)
 
 	/* Enable Function 1 */
 	sdio_claim_host(p_data->sdio_func[FUNC_1]);
-	ret = sdio_enable_func(p_data->sdio_func[FUNC_1]);
-	sdio_set_block_size(p_data->sdio_func[FUNC_1], SDIOHAL_BLK_SIZE);
-	p_data->sdio_func[FUNC_1]->max_blksize = SDIOHAL_BLK_SIZE;
+	ret = sdiohal_enable_func_locked(p_data->sdio_func[FUNC_1]);
 	sdio_release_host(p_data->sdio_func[FUNC_1]);
 	if (ret < 0) {
 		sdiohal_err("%s enable func1 err!!! ret is %d", __func__, ret);
@@ -1891,10 +1926,7 @@ void sdiohal_reset(bool full_reset)
 
 	/* Enable Function 1 */
 	sdio_claim_host(p_data->sdio_func[FUNC_1]);
-	ret = sdio_enable_func(p_data->sdio_func[FUNC_1]);
-	sdio_set_block_size(p_data->sdio_func[FUNC_1],
-			    SDIOHAL_BLK_SIZE);
-	p_data->sdio_func[FUNC_1]->max_blksize = SDIOHAL_BLK_SIZE;
+	ret = sdiohal_enable_func_locked(p_data->sdio_func[FUNC_1]);
 	sdio_release_host(p_data->sdio_func[FUNC_1]);
 	if (ret < 0) {
 		sdiohal_err("enable func1 err!!! ret is %d\n", ret);
@@ -1951,39 +1983,30 @@ static int sdiohal_probe(struct sdio_func *func,
 	ret = sdiohal_get_dev_func(func);
 	if (ret < 0) {
 		sdiohal_err("get func err\n");
-		return ret;
+		goto out_scan;
 	}
-
-	sdiohal_debug("get func ok:0x%p card:0x%p host_mmc:0x%p\n",
-		      p_data->sdio_func[FUNC_1],
-		      p_data->sdio_func[FUNC_1]->card,
-		      p_data->sdio_func[FUNC_1]->card->host);
-	p_data->sdio_dev_host = p_data->sdio_func[FUNC_1]->card->host;
-	if (p_data->sdio_dev_host == NULL) {
-		sdiohal_err("get host failed!!!");
-		return -1;
-	}
-	sdiohal_debug("get host ok!!!");
-
-	atomic_set(&p_data->xmit_start, 1);
 
 	if (!p_data->pwrseq) {
-		/* Enable Function 1 */
-		sdio_claim_host(p_data->sdio_func[FUNC_1]);
-		ret = sdio_enable_func(p_data->sdio_func[FUNC_1]);
-		sdio_set_block_size(p_data->sdio_func[FUNC_1],
-				    SDIOHAL_BLK_SIZE);
-		p_data->sdio_func[FUNC_1]->max_blksize = SDIOHAL_BLK_SIZE;
-		sdio_release_host(p_data->sdio_func[FUNC_1]);
-		if (ret < 0) {
-			sdiohal_err("enable func1 err!!! ret is %d\n", ret);
-			return ret;
+		sdio_claim_host(func);
+		ret = sdiohal_enable_func_locked(func);
+		sdio_release_host(func);
+		if (ret) {
+			sdiohal_err("configure func1 failed: %d\n", ret);
+			if (func->num == 1) {
+				kfree(p_data->sdio_func[FUNC_0]);
+				p_data->sdio_func[FUNC_0] = NULL;
+			}
+			p_data->sdio_func[FUNC_1] = NULL;
+			goto out_scan;
 		}
-		sdiohal_debug("enable func1 ok\n");
-
-		sdiohal_enable_slave_irq();
-	} else
+	} else {
 		pm_runtime_put_noidle(&func->dev);
+	}
+
+	p_data->sdio_dev_host = host;
+	atomic_set(&p_data->xmit_start, 1);
+	if (!p_data->pwrseq)
+		sdiohal_enable_slave_irq();
 
 	if (!WCN_CARD_EXIST(&p_data->xmit_cnt))
 		atomic_sub(SDIOHAL_REMOVE_CARD_VAL, &p_data->xmit_cnt);
@@ -2004,6 +2027,7 @@ static int sdiohal_probe(struct sdio_func *func,
 
 		disable_irq(p_data->irq_num);
 	}
+	p_data->scan_result = 0;
 	complete(&p_data->scan_done);
 
 	/* the card is nonremovable */
@@ -2026,6 +2050,11 @@ static int sdiohal_probe(struct sdio_func *func,
 	sdiohal_info("probe ok\n");
 
 	return 0;
+
+out_scan:
+	p_data->scan_result = ret;
+	complete(&p_data->scan_done);
+	return ret;
 }
 
 static void sdiohal_remove(struct sdio_func *func)
@@ -2052,25 +2081,28 @@ static void sdiohal_remove(struct sdio_func *func)
 		free_irq(p_data->irq_num, &func->dev);
 }
 
-static void sdiohal_launch_thread(void)
+static int sdiohal_launch_thread(void)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
+	struct task_struct *tx_thread, *rx_thread;
 
-	p_data->tx_thread =
-		kthread_create(sdiohal_tx_thread, NULL, "sdiohal_tx_thread");
-	if (p_data->tx_thread)
-		wake_up_process(p_data->tx_thread);
-	else {
-		sdiohal_err("create sdiohal_tx_thread fail\n");
-		return;
+	tx_thread = kthread_create(sdiohal_tx_thread, NULL, "sdiohal_tx_thread");
+	if (IS_ERR(tx_thread))
+		return PTR_ERR(tx_thread);
+
+	rx_thread = kthread_create(sdiohal_rx_thread, NULL, "sdiohal_rx_thread");
+	if (IS_ERR(rx_thread)) {
+		kthread_stop(tx_thread);
+		return PTR_ERR(rx_thread);
 	}
 
-	p_data->rx_thread =
-	    kthread_create(sdiohal_rx_thread, NULL, "sdiohal_rx_thread");
-	if (p_data->rx_thread)
-		wake_up_process(p_data->rx_thread);
-	else
-		sdiohal_err("creat sdiohal_rx_thread fail\n");
+	p_data->tx_thread = tx_thread;
+	p_data->rx_thread = rx_thread;
+	get_task_struct(tx_thread);
+	get_task_struct(rx_thread);
+	wake_up_process(tx_thread);
+	wake_up_process(rx_thread);
+	return 0;
 }
 
 static void sdiohal_stop_thread(void)
@@ -2079,15 +2111,17 @@ static void sdiohal_stop_thread(void)
 
 	sdiohal_info("[%s]enter\n", __func__);
 	atomic_set(&p_data->flag_resume, 1);
-	p_data->exit_flag = 1;
+	WRITE_ONCE(p_data->exit_flag, true);
 	if (p_data->tx_thread) {
 		sdiohal_tx_up();
 		kthread_stop(p_data->tx_thread);
+		put_task_struct(p_data->tx_thread);
 		p_data->tx_thread = NULL;
 	}
 	if (p_data->rx_thread) {
 		sdiohal_rx_up();
 		kthread_stop(p_data->rx_thread);
+		put_task_struct(p_data->rx_thread);
 		p_data->rx_thread = NULL;
 	}
 }
@@ -2165,6 +2199,48 @@ void sdiohal_remove_card(void)
 	sdiohal_unlock_scan_ws();
 }
 
+/*
+ * Power-cycle the chip through the MMC core and enable function 1 again.
+ * On boards with an mmc-pwrseq this pulses the chip's reset line, the same
+ * as unbinding and rebinding the SDIO host. Only used during start-up,
+ * before the SDIO interrupt is claimed and before firmware is loaded.
+ */
+int sdiohal_hw_reset_card(void)
+{
+	struct sdiohal_data_t *p_data = sdiohal_get_data();
+	struct sdio_func *func;
+	int ret;
+
+	if (!p_data || !WCN_CARD_EXIST(&p_data->xmit_cnt) ||
+	    !p_data->sdio_func[FUNC_1])
+		return -ENODEV;
+	func = p_data->sdio_func[FUNC_1];
+
+	sdiohal_info("%s: power-cycling the chip\n", __func__);
+	sdio_claim_host(func);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
+	ret = mmc_hw_reset(func->card);
+#else
+	ret = mmc_hw_reset(func->card->host);
+#endif
+	/* > 0: the core chose to remove and re-detect the card instead */
+	if (ret > 0)
+		ret = -EBUSY;
+	if (!ret)
+		ret = sdiohal_enable_func_locked(func);
+	sdio_release_host(func);
+
+	if (ret) {
+		sdiohal_err("%s failed: %d\n", __func__, ret);
+		return ret;
+	}
+
+	sdiohal_set_cp_pin_status();
+	sdiohal_enable_slave_irq();
+
+	return 0;
+}
+
 int sdiohal_scan_card(void)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
@@ -2211,17 +2287,11 @@ int sdiohal_scan_card(void)
 		sdio_set_max_reqsz(0x80000);
 
 		if (!p_data->pwrseq) {
-			/* Enable Function 1 */
-			sdio_claim_host(p_data->sdio_func[FUNC_1]);
-			ret = sdio_enable_func(p_data->sdio_func[FUNC_1]);
-			sdio_set_block_size(p_data->sdio_func[FUNC_1],
-					SDIOHAL_BLK_SIZE);
-			p_data->sdio_func[FUNC_1]->max_blksize =
-				SDIOHAL_BLK_SIZE;
-			sdio_release_host(p_data->sdio_func[FUNC_1]);
+			sdio_claim_host(func);
+			ret = sdiohal_enable_func_locked(func);
+			sdio_release_host(func);
 			if (ret < 0) {
-				sdiohal_err("enable func1 err!!! ret is %d\n",
-					    ret);
+				sdiohal_err("configure func1 failed: %d\n", ret);
 				return ret;
 			}
 			sdiohal_info("enable func1 ok\n");
@@ -2263,26 +2333,33 @@ int sdiohal_scan_card(void)
 	init_completion(&p_data->scan_done);
 	ret = sdio_register_driver(&sdiohal_driver);
 	if (ret != 0) {
+		sdiohal_unlock_scan_ws();
 		sdiohal_err("sdio_register_driver error :%d\n", ret);
 		return ret;
 	}
 	if (wait_for_completion_timeout(&p_data->scan_done,
 		msecs_to_jiffies(2500)) == 0) {
-		sdiohal_unlock_scan_ws();
-		sdio_unregister_driver(&sdiohal_driver);
 		sdiohal_err("wait scan card time out\n");
-		return -ENODEV;
+		ret = -ENODEV;
+		goto unregister;
 	}
+	ret = p_data->scan_result;
+	if (ret)
+		goto unregister;
 	if (!p_data->sdio_dev_host) {
-		sdiohal_unlock_scan_ws();
-		sdio_unregister_driver(&sdiohal_driver);
 		sdiohal_err("sdio_dev_host is NULL!\n");
-		return -ENODEV;
+		ret = -ENODEV;
+		goto unregister;
 	}
 
 	sdiohal_unlock_scan_ws();
 	sdiohal_info("scan end!\n");
 
+	return 0;
+
+unregister:
+	sdiohal_unlock_scan_ws();
+	sdio_unregister_driver(&sdiohal_driver);
 	return ret;
 }
 
@@ -2309,18 +2386,22 @@ int sdiohal_init(void)
 	atomic_set(&p_data->xmit_cnt, SDIOHAL_REMOVE_CARD_VAL);
 	sdiohal_data = p_data;
 
-	if (sdiohal_parse_dt() < 0)
-		return -1;
+	ret = sdiohal_parse_dt();
+	if (ret)
+		goto err_free;
 
 	ret = sdiohal_misc_init();
-	if (ret != 0) {
-		sdiohal_err("sdiohal_misc_init error :%d\n", ret);
-		return -1;
-	}
+	if (ret)
+		goto err_free;
 
-	sdiohal_launch_thread();
-	if (p_data->irq_type == SDIOHAL_RX_EXTERNAL_IRQ)
-		sdiohal_host_irq_init(p_data->gpio_num);
+	if (p_data->irq_type == SDIOHAL_RX_EXTERNAL_IRQ) {
+		ret = sdiohal_host_irq_init(p_data->gpio_num);
+		if (ret)
+			goto err_misc;
+	}
+	ret = sdiohal_launch_thread();
+	if (ret)
+		goto err_misc;
 	p_data->flag_init = true;
 
 #ifdef CONFIG_DEBUG_FS
@@ -2331,6 +2412,21 @@ int sdiohal_init(void)
 	sdiohal_info("sdiohal_init ok\n");
 
 	return 0;
+
+err_misc:
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
+	if (p_data->irq_type == SDIOHAL_RX_EXTERNAL_IRQ && p_data->irq_num > 0)
+		gpio_free(p_data->gpio_num);
+#endif
+	sdiohal_misc_deinit();
+err_free:
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+	if (p_data->gpio_num)
+		gpiod_put(p_data->gpio_num);
+#endif
+	sdiohal_data = NULL;
+	kfree(p_data);
+	return ret;
 }
 
 void sdiohal_exit(void)
@@ -2347,14 +2443,15 @@ void sdiohal_exit(void)
 		sdiohal_info("Already exist card!\n");
 		sdiohal_remove_card();
 	}
+	sdiohal_stop_thread();
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
-	/* GPIO managed automatically with devm_gpiod_get */
+	if (p_data->gpio_num)
+		gpiod_put(p_data->gpio_num);
 #else
 	if ((p_data->irq_type == SDIOHAL_RX_EXTERNAL_IRQ) &&
 		(p_data->irq_num > 0))
 		gpio_free(p_data->gpio_num);
 #endif
-	sdiohal_stop_thread();
 	sdiohal_misc_deinit();
 	if (sdiohal_data) {
 		sdiohal_data->sdio_dev_host = NULL;

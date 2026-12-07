@@ -39,17 +39,16 @@ int sprdwl_send_data(struct sprdwl_vif *vif, struct sprdwl_msg_buf *msg,
 	unsigned long align_addr;
 	unsigned char *buf = NULL;
 	struct sprdwl_intf *intf;
-	unsigned int plen = cpu_to_le16(skb->len);
+	unsigned int plen = skb->len;
 
 	intf = (struct sprdwl_intf *)vif->priv->hw_priv;
-	buf = skb->data;
 
 	if (sprdwl_intf_fill_msdu_dscr(vif, skb, SPRDWL_TYPE_DATA, offset))
 		return -EPERM;
 #ifdef OTT_UWE
 	skb_push(skb, 3);
 	if ((unsigned long)skb->data & 0x3) {
-		if (!skb_pad(skb, 8)) {
+		if (!__skb_pad(skb, 8, false)) {
 			align_addr = roundup((unsigned long)skb->data, 4);
 			delta = align_addr - (unsigned long)skb->data;
 			memmove((void *)align_addr, skb->data, skb->len);
@@ -61,20 +60,21 @@ int sprdwl_send_data(struct sprdwl_vif *vif, struct sprdwl_msg_buf *msg,
 		}
 	}
 #endif
+	buf = skb_tail_pointer(skb) - plen;
 	sprdwl_fill_msg(msg, skb, skb->data, skb->len);
 
 	if (sprdwl_filter_send_tcp_ack(vif->priv, msg, buf, plen))
 		return 0;
-
-	ret = sprdwl_intf_tx(vif->priv, msg);
-	if (ret)
-		wl_err("%s TX data Err: %d\n", __func__, ret);
 
 	if (intf->tdls_flow_count_enable == 1 &&
 		vif->sm_state == SPRDWL_CONNECTED)
 		count_tdls_flow(vif,
 				skb->data + offset + intf->hif_offset,
 				skb->len - offset - intf->hif_offset);
+
+	ret = sprdwl_intf_tx(vif->priv, msg);
+	if (ret)
+		wl_err("%s TX data Err: %d\n", __func__, ret);
 
 	return ret;
 }
@@ -149,14 +149,17 @@ void sprdwl_rx_skb_process(struct sprdwl_priv *priv, struct sk_buff *skb)
 	struct sprdwl_intf *intf;
 	struct ethhdr *eth;
 
-	intf = (struct sprdwl_intf *)priv->hw_priv;
-
 	if (unlikely(!priv)) {
 		wl_err("%s priv not init.\n", __func__);
-		goto err;
+		dev_kfree_skb(skb);
+		return;
 	}
+	intf = priv->hw_priv;
 
 	msdu_desc = (struct rx_msdu_desc *)skb->data;
+	if (!sprdwl_rx_msdu_fits(msdu_desc, skb_tailroom(skb)) ||
+	    msdu_desc->msdu_len < ETH_HLEN)
+		goto err;
 	if (msdu_desc->ctx_id >= SPRDWL_MAC_INDEX_MAX) {
 		wl_err("%s [ctx_id %d]RX err\n", __func__, msdu_desc->ctx_id);
 		goto err;
@@ -169,11 +172,10 @@ void sprdwl_rx_skb_process(struct sprdwl_priv *priv, struct sk_buff *skb)
 		goto err;
 	}
 
-	/* Sanity check for bug 846454 */
-	if (vif->ndev == NULL) {
+	if (!vif->ndev) {
 		wl_err("%s ndev is NULL, ctx_id = %d\n",
 		       __func__, msdu_desc->ctx_id);
-		BUG_ON(1);
+		goto err_put_vif;
 	}
 
 	ndev = vif->ndev;
@@ -186,7 +188,7 @@ void sprdwl_rx_skb_process(struct sprdwl_priv *priv, struct sk_buff *skb)
 			wl_err("%s, drop loopback pkt, macaddr:%02x:%02x:%02x:%02x:%02x:%02x\n",
 				__func__, skb->data[0], skb->data[1], skb->data[2],
 				skb->data[3], skb->data[4], skb->data[5]);
-			goto err;
+			goto err_put_vif;
 		}
 
 	if (intf->tdls_flow_count_enable == 1)
@@ -224,6 +226,8 @@ void sprdwl_rx_skb_process(struct sprdwl_priv *priv, struct sk_buff *skb)
 
 	return;
 
+err_put_vif:
+	sprdwl_put_vif(vif);
 err:
 	dev_kfree_skb(skb);
 #if defined(MORE_DEBUG)

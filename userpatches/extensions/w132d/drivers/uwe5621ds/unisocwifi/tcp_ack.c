@@ -9,6 +9,13 @@
 #include "intf_ops.h"
 #include "tcp_ack.h"
 
+static bool tcp_ack_drop_enable = true;
+module_param(tcp_ack_drop_enable, bool, 0444);
+MODULE_PARM_DESC(tcp_ack_drop_enable, "Enable outgoing TCP ACK filtering");
+
+static unsigned int tcp_ack_drop_cnt = SPRDWL_TCP_ACK_DROP_CNT;
+module_param(tcp_ack_drop_cnt, uint, 0444);
+MODULE_PARM_DESC(tcp_ack_drop_cnt, "Send one held ACK per this many ACKs (1-99)");
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
 static void sprdwl_tcp_ack_timeout(struct timer_list *t)
@@ -34,7 +41,8 @@ static void sprdwl_tcp_ack_timeout(unsigned long data)
 
 	write_seqlock_bh(&ack_info->seqlock);
 	msg = ack_info->msgbuf;
-	if (ack_info->busy && msg && !ack_info->in_send_msg) {
+	/* Send the held ACK even when the previous one is still queued. */
+	if (ack_info->busy && msg) {
 		ack_info->msgbuf = NULL;
 		ack_info->drop_cnt = 0;
 		ack_info->in_send_msg = msg;
@@ -54,7 +62,7 @@ void sprdwl_tcp_ack_init(struct sprdwl_priv *priv)
 	memset(ack_m, 0, sizeof(struct sprdwl_tcp_ack_manage));
 	ack_m->priv = priv;
 	spin_lock_init(&ack_m->lock);
-	atomic_set(&ack_m->max_drop_cnt, SPRDWL_TCP_ACK_DROP_CNT);
+	atomic_set(&ack_m->max_drop_cnt, clamp(tcp_ack_drop_cnt, 1U, 99U));
 	ack_m->last_time = jiffies;
 	ack_m->timeout = msecs_to_jiffies(SPRDWL_ACK_OLD_TIME);
 
@@ -72,7 +80,7 @@ void sprdwl_tcp_ack_init(struct sprdwl_priv *priv)
 #endif
 	}
 
-	atomic_set(&ack_m->enable, 1);
+	atomic_set(&ack_m->enable, tcp_ack_drop_enable);
 	ack_m->ack_winsize = MIN_WIN;
 }
 
@@ -85,14 +93,13 @@ void sprdwl_tcp_ack_deinit(struct sprdwl_priv *priv)
 	atomic_set(&ack_m->enable, 0);
 
 	for (i = 0; i < SPRDWL_TCP_ACK_NUM; i++) {
-		drop_msg = NULL;
-
+		/* The callback takes the seqlock and can queue a TX message. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+		timer_shutdown_sync(&ack_m->ack_info[i].timer);
+#else
+		del_timer_sync(&ack_m->ack_info[i].timer);
+#endif
 		write_seqlock_bh(&ack_m->ack_info[i].seqlock);
-		#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
-		timer_delete(&ack_m->ack_info[i].timer);
-		#else
-		del_timer(&ack_m->ack_info[i].timer);
-		#endif
 		drop_msg = ack_m->ack_info[i].msgbuf;
 		ack_m->ack_info[i].msgbuf = NULL;
 		write_sequnlock_bh(&ack_m->ack_info[i].seqlock);
@@ -102,38 +109,50 @@ void sprdwl_tcp_ack_deinit(struct sprdwl_priv *priv)
 	}
 }
 
-static int sprdwl_tcp_check_quick_ack(unsigned char *buf,
+static struct tcphdr *
+sprdwl_tcp_ack_header(void *data, unsigned int len, struct iphdr **ip,
+		      int *tcp_len)
+{
+	struct ethhdr *eth = data;
+	struct iphdr *iphdr = data + ETH_HLEN;
+	struct tcphdr *tcp;
+	unsigned int ip_len, ihl, thl;
+
+	if (len < ETH_HLEN + sizeof(*iphdr) ||
+	    eth->h_proto != htons(ETH_P_IP) || iphdr->version != 4 ||
+	    iphdr->protocol != IPPROTO_TCP || ip_is_fragment(iphdr))
+		return NULL;
+	ip_len = ntohs(iphdr->tot_len);
+	ihl = iphdr->ihl * 4;
+	if (ihl < sizeof(*iphdr) || ip_len > len - ETH_HLEN ||
+	    ip_len < ihl + sizeof(*tcp))
+		return NULL;
+	tcp = (void *)iphdr + ihl;
+	thl = tcp->doff * 4;
+	if (thl < sizeof(*tcp) || thl > ip_len - ihl || !tcp->ack)
+		return NULL;
+	*ip = iphdr;
+	*tcp_len = ip_len - ihl;
+	return tcp;
+}
+
+static int sprdwl_tcp_check_quick_ack(unsigned char *buf, unsigned int len,
 				      struct sprdwl_tcp_ack_msg *msg)
 {
-	int ip_hdr_len;
-	unsigned char *temp;
-	struct ethhdr *ethhdr;
-	struct iphdr *iphdr;
-	struct tcphdr *tcphdr;
+	struct iphdr *ip;
+	struct tcphdr *tcp;
+	int tcp_len;
 
-	ethhdr = (struct ethhdr *)buf;
-	if (ethhdr->h_proto != htons(ETH_P_IP))
-		return 0;
-	iphdr = (struct iphdr *)(ethhdr + 1);
-	if (iphdr->version != 4 || iphdr->protocol != IPPROTO_TCP)
-		return 0;
-	ip_hdr_len = iphdr->ihl * 4;
-	temp = (unsigned char *)(iphdr) + ip_hdr_len;
-	tcphdr = (struct tcphdr *)temp;
-	/* TCP_FLAG_ACK */
-	if (!(temp[13] & 0x10))
+	tcp = sprdwl_tcp_ack_header(buf, len, &ip, &tcp_len);
+	if (!tcp || !tcp->psh)
 		return 0;
 
-	if (temp[13] & 0x8) {
-		msg->saddr = iphdr->daddr;
-		msg->daddr = iphdr->saddr;
-		msg->source = tcphdr->dest;
-		msg->dest = tcphdr->source;
-		msg->seq = ntohl(tcphdr->seq);
-		return 1;
-	}
-
-	return 0;
+	msg->saddr = ip->daddr;
+	msg->daddr = ip->saddr;
+	msg->source = tcp->dest;
+	msg->dest = tcp->source;
+	msg->seq = ntohl(tcp->seq);
+	return 1;
 }
 
 static int is_drop_tcp_ack(struct tcphdr *tcphdr, int tcp_tot_len,
@@ -155,22 +174,24 @@ static int is_drop_tcp_ack(struct tcphdr *tcphdr, int tcp_tot_len,
 
 			switch (opcode) {
 			case TCPOPT_EOL:
-				break;
+				return drop;
 			case TCPOPT_NOP:
 				len--;
 				continue;
 			default:
+				if (len < 2)
+					return 2;
 				opsize = *ptr++;
-				if (opsize < 2)
-					break;
-				if (opsize > len)
-					break;
+				if (opsize < 2 || opsize > len)
+					return 2;
 
 				switch (opcode) {
 				/* TODO: Add other ignore opt */
 				case TCPOPT_TIMESTAMP:
 					break;
 				case TCPOPT_WINDOW:
+					if (opsize != TCPOLEN_WINDOW)
+						return 2;
 					if (*ptr < 15)
 						*win_scale = (1 << (*ptr));
 					break;
@@ -191,32 +212,19 @@ static int is_drop_tcp_ack(struct tcphdr *tcphdr, int tcp_tot_len,
  *	1 for ack which can be drop
  *	2 for other ack whith more info
  */
-static int sprdwl_tcp_check_ack(unsigned char *buf,
+static int sprdwl_tcp_check_ack(unsigned char *buf, unsigned int len,
 				struct sprdwl_tcp_ack_msg *msg,
 				unsigned short *win_scale)
 {
 	int ret;
-	int ip_hdr_len;
 	int tcp_tot_len;
-	unsigned char *temp;
-	struct ethhdr *ethhdr;
 	struct iphdr *iphdr;
 	struct tcphdr *tcphdr;
 
-	ethhdr = (struct ethhdr *)buf;
-	if (ethhdr->h_proto != htons(ETH_P_IP))
-		return 0;
-	iphdr = (struct iphdr *)(ethhdr + 1);
-	if (iphdr->version != 4 || iphdr->protocol != IPPROTO_TCP)
-		return 0;
-	ip_hdr_len = iphdr->ihl * 4;
-	temp = (unsigned char *)(iphdr) + ip_hdr_len;
-	tcphdr = (struct tcphdr *)temp;
-	/* TCP_FLAG_ACK */
-	if (!(temp[13] & 0x10))
+	tcphdr = sprdwl_tcp_ack_header(buf, len, &iphdr, &tcp_tot_len);
+	if (!tcphdr)
 		return 0;
 
-	tcp_tot_len = ntohs(iphdr->tot_len) - ip_hdr_len;
 	ret = is_drop_tcp_ack(tcphdr, tcp_tot_len, win_scale);
 
 	if (ret > 0) {
@@ -309,12 +317,13 @@ static int sprdwl_tcp_ack_alloc_index(struct sprdwl_tcp_ack_manage *ack_m)
 		do {
 			start = read_seqbegin(&ack_info->seqlock);
 			ret = -1;
-			if (!ack_info->busy) {
-				ack_m->free_index = -1;
-				ack_m->max_num++;
+			if (!ack_info->busy)
 				ret = i;
-			}
 		} while (read_seqretry(&ack_info->seqlock, start));
+	}
+	if (ret >= 0) {
+		ack_m->free_index = -1;
+		ack_m->max_num++;
 	}
 	spin_unlock_bh(&ack_m->lock);
 
@@ -425,7 +434,7 @@ void sprdwl_filter_rx_tcp_ack(struct sprdwl_priv *priv,
 		return;
 
 	if ((plen > MAX_TCP_ACK) ||
-	    !sprdwl_tcp_check_quick_ack(buf, &ack_msg))
+	    !sprdwl_tcp_check_quick_ack(buf, plen, &ack_msg))
 		return;
 
 	index = sprdwl_tcp_ack_match(ack_m, &ack_msg);
@@ -459,7 +468,7 @@ int sprdwl_filter_send_tcp_ack(struct sprdwl_priv *priv,
 		return 0;
 
 	sprdwl_tcp_ack_update(ack_m);
-	drop = sprdwl_tcp_check_ack(buf, &ack_msg, &win_scale);
+	drop = sprdwl_tcp_check_ack(buf, plen, &ack_msg, &win_scale);
 	if (!drop && (0 == win_scale))
 		return 0;
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Exercise Wi-Fi key installation and channel initialization failures."""
+"""Exercise Wi-Fi driver behavior with host-compiled kernel API stubs."""
 from pathlib import Path
 import shutil
 import unittest
@@ -632,6 +632,9 @@ int main(void) {
 #define IEEE80211_FCTL_FTYPE 0x0c
 #define IEEE80211_FCTL_STYPE 0xf0
 #define IEEE80211_FTYPE_MGMT 0
+#define READ_ONCE(x) (x)
+#define L_DBG 4
+static int sprdwl_debug_level = L_DBG;
 static char last[256];
 static int logs;
 static void capture(const char *p) { assert(strlen(p)<sizeof(last));strcpy(last,p);logs++; }
@@ -656,7 +659,253 @@ int main(void) {
     unsigned char *p=map+page-31;p[24]=0x7f;p[30]=255;
     sprdwl_cfg80211_dump_frame_prot_info(0,0,p,31);assert(strstr(last,"Unknown ACTION"));
     p[30]=0;sprdwl_cfg80211_dump_frame_prot_info(0,0,p,31);assert(strstr(last,"Notice of Absence"));
+    sprdwl_debug_level = L_DBG - 1;
+    sprdwl_cfg80211_dump_frame_prot_info(0,0,p,31);
+    assert(logs == 10);
     munmap(map,page*2);return 0;
+}
+'''
+        execute(code)
+
+    def test_sdio_receive_copies_only_the_validated_msdu(self):
+        header = (DRIVER / 'rx_msg.h').read_text()
+        code = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define container_of(ptr, type, member) ((type *)(ptr))
+#define SKB_DATA_ALIGN(n) (((n) + 15) & ~15)
+#define likely(x) (x)
+struct rx_msdu_desc { unsigned int msdu_offset, msdu_len; };
+struct sk_buff { unsigned char *data; };
+struct skb_shared_info { unsigned int unused; };
+struct sprdwl_mm { int hif_offset; };
+struct sprdwl_rx_if { struct sprdwl_mm mm_entry; void *intf; };
+
+static unsigned char packet[64], payload[32];
+static struct sk_buff skb = {payload};
+static int allocated, returned, received, mode;
+static struct sk_buff *dev_alloc_skb(int len)
+{
+    allocated = len;
+    skb.data = payload;
+    return &skb;
+}
+static void sprdwl_free_data(void *ptr, int type)
+{
+    assert(ptr == packet);
+    returned++;
+}
+static void dev_kfree_skb(struct sk_buff *buf) { abort(); }
+static int sprdwcn_bus_get_rx_mode(void) { return mode; }
+static struct sk_buff *mm_build_skb(void *ptr, int len, int type)
+{
+    assert(mode == 1 && len > 24);
+    skb.data = ptr;
+    return &skb;
+}
+static void skb_reserve(struct sk_buff *buf, int n) { buf->data += n; }
+static int fill_skb_csum(struct sk_buff *buf, unsigned short csum) { return 0; }
+static int get_sdio_data_csum(void *intf, void *data, int len) { return 0; }
+static void sprdwl_rx_process(struct sprdwl_rx_if *rx, struct sk_buff *buf)
+{
+    assert(!memcmp(buf->data, packet + 4, 20));
+    received++;
+}
+'''
+        code += header[header.index('static inline int msdu_total_len('):
+                       header.index('#ifdef RX_HW_CSUM', header.index('static inline int msdu_total_len('))]
+        source = (DRIVER / 'mm.c').read_text()
+        code += source[source.index('static struct sk_buff *mm_data2skb_copy'):
+                       source.index('static inline void mm_flush_buffer')]
+        code += function(source, 'mm_normal_data_process')
+        code += r'''
+int main(void)
+{
+    struct sprdwl_rx_if rx = { .mm_entry.hif_offset = 4 };
+    struct rx_msdu_desc desc = { .msdu_offset = 8, .msdu_len = 12 };
+
+    memset(packet, 0x5a, sizeof(packet));
+    memcpy(packet + 4, &desc, sizeof(desc));
+    mm_normal_data_process(&rx.mm_entry, packet, 19, 0);
+    assert(returned == 1 && received == 0 && allocated == 0);
+
+    mm_normal_data_process(&rx.mm_entry, packet, 28, 0);
+    assert(returned == 2 && received == 1 && allocated == 24);
+    assert(payload[24] == 0);
+
+    mode = 1;
+    mm_normal_data_process(&rx.mm_entry, packet, 48, 0);
+    assert(returned == 2 && received == 2);
+    return 0;
+}
+'''
+        execute(code)
+
+    def test_gro_respects_netdev_lifecycle_and_napi_budget(self):
+        source = (DRIVER / 'main.c').read_text()
+        code = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#define container_of(ptr, type, field) ((type *)((char *)(ptr) - offsetof(type, field)))
+#define KERNEL_VERSION(a, b, c) (((a) << 16) | ((b) << 8) | (c))
+#define LINUX_VERSION_CODE KERNEL_VERSION(7, 3, 0)
+#define NAPI_POLL_WEIGHT 4
+#define SPRDWL_RX_GRO_MAX_QUEUED (4 * NAPI_POLL_WEIGHT)
+#define wl_ndev_log(...) ((void)0)
+#define netdev_priv(ndev) ((ndev)->vif)
+
+struct net_device {
+    struct sprdwl_vif *vif;
+    struct { unsigned int rx_dropped; } stats;
+    bool tx_running;
+};
+struct napi_struct { bool registered, enabled; int schedules, completed; };
+struct sk_buff { int unused; };
+struct sk_buff_head { bool lock, initialized; unsigned int pending; };
+struct sprdwl_vif {
+    struct net_device *ndev;
+    void *priv;
+    struct sk_buff_head rx_gro_queue;
+    struct napi_struct rx_napi;
+    bool rx_napi_enabled;
+};
+static unsigned int received, freed, purged;
+static bool gro_enabled = true;
+static struct sk_buff packet;
+
+static void spin_lock(bool *lock) { assert(!*lock); *lock = true; }
+static void spin_unlock(bool *lock) { assert(*lock); *lock = false; }
+#define spin_lock_bh spin_lock
+#define spin_unlock_bh spin_unlock
+
+static void skb_queue_head_init(struct sk_buff_head *queue)
+{
+    assert(!queue->initialized);
+    queue->initialized = true;
+}
+static unsigned int skb_queue_len(struct sk_buff_head *queue)
+{
+    assert(queue->initialized);
+    return queue->pending;
+}
+static void __skb_queue_tail(struct sk_buff_head *queue, struct sk_buff *skb)
+{
+    assert(queue->lock && queue->initialized && skb == &packet);
+    queue->pending++;
+}
+static void skb_queue_purge(struct sk_buff_head *queue)
+{
+    assert(queue->initialized && !queue->lock);
+    purged += queue->pending;
+    queue->pending = 0;
+}
+static struct sk_buff *skb_dequeue(struct sk_buff_head *queue)
+{
+    assert(queue->initialized);
+    if (!queue->pending)
+        return NULL;
+    queue->pending--;
+    return &packet;
+}
+static void napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb)
+{
+    assert(napi->enabled && skb == &packet);
+    received++;
+}
+static void napi_complete_done(struct napi_struct *napi, int done)
+{
+    napi->completed++;
+}
+static void netif_napi_add(struct net_device *ndev, struct napi_struct *napi,
+                           int (*poll)(struct napi_struct *, int))
+{
+    assert(!napi->registered && ndev->vif->rx_gro_queue.initialized);
+    napi->registered = true;
+}
+static void netif_napi_del(struct napi_struct *napi)
+{
+    assert(napi->registered && !napi->enabled);
+    napi->registered = false;
+}
+static void napi_enable(struct napi_struct *napi)
+{
+    assert(napi->registered && !napi->enabled);
+    napi->enabled = true;
+}
+static void napi_disable(struct napi_struct *napi)
+{
+    struct sprdwl_vif *vif = container_of(napi, struct sprdwl_vif, rx_napi);
+
+    assert(napi->enabled && !vif->rx_napi_enabled && !vif->rx_gro_queue.lock);
+    napi->enabled = false;
+}
+static void napi_schedule(struct napi_struct *napi)
+{
+    assert(napi->enabled);
+    napi->schedules++;
+}
+static void dev_kfree_skb_any(struct sk_buff *skb) { assert(skb == &packet); freed++; }
+static bool sprdwl_sdio_rx_gro(void *priv) { return gro_enabled; }
+static int sprdwl_init_fw(struct sprdwl_vif *vif) { return 0; }
+static void sprdwl_uninit_fw(struct sprdwl_vif *vif) {}
+static void netif_start_queue(struct net_device *ndev) { ndev->tx_running = true; }
+static void netif_stop_queue(struct net_device *ndev) { ndev->tx_running = false; }
+static bool netif_carrier_ok(struct net_device *ndev) { return false; }
+static void netif_carrier_off(struct net_device *ndev) {}
+static void sprdwl_scan_done(struct sprdwl_vif *vif, bool abort) {}
+static void sprdwl_sched_scan_done(struct sprdwl_vif *vif, bool abort) {}
+'''
+        for name in ('sprdwl_rx_gro_poll', 'sprdwl_rx_gro_enqueue',
+                     'sprdwl_init', 'sprdwl_open', 'sprdwl_close', 'sprdwl_uninit'):
+            code += function(source, name) + '\n'
+        code += r'''
+int main(void)
+{
+    struct sprdwl_vif vif = {0};
+    struct net_device ndev = {.vif = &vif};
+    vif.ndev = &ndev;
+
+    assert(sprdwl_init(&ndev) == 0 && !vif.rx_napi.enabled);
+    assert(sprdwl_open(&ndev) == 0 && ndev.tx_running);
+    for (int i = 0; i < 5; i++)
+        sprdwl_rx_gro_enqueue(&vif, &packet);
+    assert(vif.rx_napi.schedules == 1);
+    assert(sprdwl_rx_gro_poll(&vif.rx_napi, 0) == 0);
+    assert(vif.rx_gro_queue.pending == 5 && vif.rx_napi.completed == 0);
+    assert(sprdwl_rx_gro_poll(&vif.rx_napi, 3) == 3);
+    assert(vif.rx_gro_queue.pending == 2 && vif.rx_napi.completed == 0);
+    assert(sprdwl_rx_gro_poll(&vif.rx_napi, 3) == 2);
+    assert(vif.rx_napi.completed == 1 && received == 5);
+
+    for (int i = 0; i <= SPRDWL_RX_GRO_MAX_QUEUED; i++)
+        sprdwl_rx_gro_enqueue(&vif, &packet);
+    assert(freed == 1 && ndev.stats.rx_dropped == 1);
+    assert(sprdwl_close(&ndev) == 0 && !ndev.tx_running);
+    assert(purged == SPRDWL_RX_GRO_MAX_QUEUED);
+    sprdwl_rx_gro_enqueue(&vif, &packet);
+    assert(vif.rx_gro_queue.pending == 0 && vif.rx_napi.schedules == 2);
+    assert(freed == 2 && ndev.stats.rx_dropped == 2);
+
+    assert(sprdwl_open(&ndev) == 0);
+    sprdwl_rx_gro_enqueue(&vif, &packet);
+    assert(vif.rx_napi.schedules == 3);
+    assert(sprdwl_rx_gro_poll(&vif.rx_napi, 3) == 1 && received == 6);
+    assert(sprdwl_close(&ndev) == 0);
+    sprdwl_uninit(&ndev);
+    assert(!vif.rx_napi.registered);
+
+    vif = (struct sprdwl_vif){.ndev = &ndev};
+    gro_enabled = false;
+    assert(sprdwl_init(&ndev) == 0 && !vif.rx_gro_queue.initialized);
+    assert(sprdwl_open(&ndev) == 0 && ndev.tx_running);
+    assert(sprdwl_close(&ndev) == 0 && !ndev.tx_running);
+    sprdwl_uninit(&ndev);
+    return 0;
 }
 '''
         execute(code)

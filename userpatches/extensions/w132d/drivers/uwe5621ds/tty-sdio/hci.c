@@ -44,8 +44,11 @@ struct sprd_hci {
 	struct device *dev;
 	/* RX reassembly: one HCI packet may span SDIO blocks, one block may hold several */
 	struct sk_buff *rx_skb;
-	unsigned int rx_hdr_len;
-	unsigned int rx_want;
+	unsigned int rx_remaining;
+	u8 rx_hdr[HCI_ACL_HDR_SIZE];
+	u8 rx_hdr_len;
+	u8 rx_hdr_received;
+	u8 rx_type;
 	bool rx_enabled;
 	bool reset_pending;
 	bdaddr_t bdaddr;
@@ -339,7 +342,8 @@ static void sprd_hci_clear_rx(struct sprd_hci *sh)
 	kfree_skb(sh->rx_skb);
 	sh->rx_skb = NULL;
 	sh->rx_hdr_len = 0;
-	sh->rx_want = 0;
+	sh->rx_hdr_received = 0;
+	sh->rx_remaining = 0;
 }
 
 static int sprd_hci_close(struct hci_dev *hdev)
@@ -413,17 +417,17 @@ static unsigned int sprd_hci_hdr_len(u8 type)
 	}
 }
 
-static unsigned int sprd_hci_payload_len(struct sk_buff *skb)
+static unsigned int sprd_hci_payload_len(u8 type, const u8 *hdr)
 {
-	switch (hci_skb_pkt_type(skb)) {
+	switch (type) {
 	case HCI_EVENT_PKT:
-		return ((struct hci_event_hdr *)skb->data)->plen;
+		return ((const struct hci_event_hdr *)hdr)->plen;
 	case HCI_ACLDATA_PKT:
-		return __le16_to_cpu(((struct hci_acl_hdr *)skb->data)->dlen);
+		return __le16_to_cpu(((const struct hci_acl_hdr *)hdr)->dlen);
 	case HCI_SCODATA_PKT:
-		return ((struct hci_sco_hdr *)skb->data)->dlen;
+		return ((const struct hci_sco_hdr *)hdr)->dlen;
 	case HCI_ISODATA_PKT:
-		return __le16_to_cpu(((struct hci_iso_hdr *)skb->data)->dlen) & 0x3fff;
+		return __le16_to_cpu(((const struct hci_iso_hdr *)hdr)->dlen) & 0x3fff;
 	default:
 		return 0;
 	}
@@ -446,44 +450,73 @@ void sprd_hci_recv(const unsigned char *data, int len)
 	while (len > 0) {
 		unsigned int n;
 
-		if (!sh->rx_skb) {
-			u8 type = *data++;
-
+		if (!sh->rx_hdr_len) {
+			sh->rx_type = *data++;
 			len--;
-			sh->rx_hdr_len = sprd_hci_hdr_len(type);
+			sh->rx_hdr_len = sprd_hci_hdr_len(sh->rx_type);
 			if (!sh->rx_hdr_len) {
 				hdev->stat.err_rx++;
 				continue;	/* resynchronise on the next byte */
 			}
-			sh->rx_skb = bt_skb_alloc(HCI_MAX_FRAME_SIZE, GFP_ATOMIC);
-			if (!sh->rx_skb) {
-				hdev->stat.err_rx++;
-				goto out;
-			}
-			hci_skb_pkt_type(sh->rx_skb) = type;
-			sh->rx_want = sh->rx_hdr_len;
 		}
 
-		n = min_t(unsigned int, len, sh->rx_want - sh->rx_skb->len);
-		if (n > skb_tailroom(sh->rx_skb)) {
-			hdev->stat.err_rx++;
-			sprd_hci_clear_rx(sh);
-			goto out;
+		if (sh->rx_hdr_received < sh->rx_hdr_len) {
+			unsigned int frame_len;
+
+			n = min_t(unsigned int, len,
+				  sh->rx_hdr_len - sh->rx_hdr_received);
+			memcpy(sh->rx_hdr + sh->rx_hdr_received, data, n);
+			sh->rx_hdr_received += n;
+			data += n;
+			len -= n;
+			if (sh->rx_hdr_received < sh->rx_hdr_len)
+				break;
+
+			sh->rx_remaining = sprd_hci_payload_len(sh->rx_type, sh->rx_hdr);
+			frame_len = sh->rx_hdr_len + sh->rx_remaining;
+			if (frame_len <= HCI_MAX_FRAME_SIZE)
+				sh->rx_skb = bt_skb_alloc(frame_len, GFP_ATOMIC);
+			if (sh->rx_skb) {
+				hci_skb_pkt_type(sh->rx_skb) = sh->rx_type;
+				skb_put_data(sh->rx_skb, sh->rx_hdr, sh->rx_hdr_len);
+			} else {
+				/* Consume this frame's payload before parsing another header. */
+				hdev->stat.err_rx++;
+			}
 		}
-		skb_put_data(sh->rx_skb, data, n);
+
+		n = min_t(unsigned int, len, sh->rx_remaining);
+		if (n && sh->rx_skb)
+			skb_put_data(sh->rx_skb, data, n);
+		sh->rx_remaining -= n;
 		data += n;
 		len -= n;
+		if (sh->rx_remaining)
+			continue;
 
-		if (sh->rx_skb->len == sh->rx_hdr_len && sh->rx_want == sh->rx_hdr_len)
-			sh->rx_want = sh->rx_hdr_len + sprd_hci_payload_len(sh->rx_skb);
-
-		if (sh->rx_skb->len == sh->rx_want) {
+		if (sh->rx_skb) {
 			hdev->stat.byte_rx += sh->rx_skb->len;
-			hci_recv_frame(hdev, sh->rx_skb);
+			if (hci_recv_frame(hdev, sh->rx_skb))
+				hdev->stat.err_rx++;
 			sh->rx_skb = NULL;
 		}
+		sprd_hci_clear_rx(sh);
 	}
 out:
+	spin_unlock_irqrestore(&sprd_hci_lock, flags);
+}
+
+void sprd_hci_rx_error(void)
+{
+	struct sprd_hci *sh;
+	unsigned long flags;
+
+	spin_lock_irqsave(&sprd_hci_lock, flags);
+	sh = sprd_hci;
+	if (sh && sh->rx_enabled) {
+		sh->hdev->stat.err_rx++;
+		sprd_hci_clear_rx(sh);
+	}
 	spin_unlock_irqrestore(&sprd_hci_lock, flags);
 }
 

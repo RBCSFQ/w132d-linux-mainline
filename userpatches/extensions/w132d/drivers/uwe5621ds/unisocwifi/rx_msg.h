@@ -47,10 +47,6 @@ struct sprdwl_rx_if {
 	struct work_struct rx_work;
 	struct workqueue_struct *rx_queue;
 
-#ifdef RX_NAPI
-	struct sprdwl_msg_list rx_data_list;
-	struct napi_struct napi_rx;
-#endif
 
 	struct sprdwl_mm mm_entry;
 	struct sprdwl_rx_ba_entry ba_entry;
@@ -206,18 +202,24 @@ struct rx_mh_desc {
 	u32 phy_rx_mode;	/* PHY RX MODE from PA RX DESCRIPTOR */
 } __packed;
 
-static inline int msdu_total_len(struct rx_msdu_desc *msdu_desc)
+static inline int msdu_total_len(const struct rx_msdu_desc *msdu_desc)
 {
 	return msdu_desc->msdu_offset + msdu_desc->msdu_len;
 }
 
+static inline bool sprdwl_rx_msdu_fits(const struct rx_msdu_desc *desc, int len)
+{
+	return len >= (int)sizeof(*desc) && desc->msdu_offset >= sizeof(*desc) &&
+	       msdu_total_len(desc) <= len;
+}
+
 #ifdef RX_HW_CSUM
-unsigned short get_sdio_data_csum(void *entry, void *data);
+unsigned short get_sdio_data_csum(void *entry, void *data, int len);
 unsigned short get_pcie_data_csum(void *entry, void *data);
 int fill_skb_csum(struct sk_buff *skb, unsigned short csum);
 #else
 static inline unsigned short
-get_sdio_data_csum(void *entry, void *data)
+get_sdio_data_csum(void *entry, void *data, int len)
 {
 	return 0;
 }
@@ -256,7 +258,6 @@ void sprdwl_rx_process(struct sprdwl_rx_if *rx_if, struct sk_buff *pskb);
 void sprdwl_rx_send_cmd(struct sprdwl_intf *intf, void *data, int len,
 			unsigned char id, unsigned char ctx_id);
 int sprdwl_pkt_log_save(struct sprdwl_intf *intf, void *data);
-void sprdwl_rx_napi_init(struct net_device *ndev, struct sprdwl_intf *intf);
 int sprdwl_rx_init(struct sprdwl_intf *intf);
 int sprdwl_rx_deinit(struct sprdwl_intf *intf);
 

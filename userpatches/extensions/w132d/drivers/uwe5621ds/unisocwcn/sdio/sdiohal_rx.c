@@ -126,10 +126,11 @@ static int sdiohal_rx_buf_parser(char *data_buf, int valid_len, int buf_len)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
 	struct sdio_puh_t *puh;
-	struct sdiohal_list_t *data_list;
+	struct sdiohal_list_t data_list;
+	struct mbuf_t *mbuf;
 	unsigned char *p = (unsigned char *)data_buf;
 	unsigned int parse_len = 0, payload_len, step;
-	int channel;
+	int channel, ret;
 
 	if (valid_len < 0 || buf_len < 0)
 		return -EINVAL;
@@ -153,17 +154,15 @@ static int sdiohal_rx_buf_parser(char *data_buf, int valid_len, int buf_len)
 			if (channel < 0 || channel >= SDIO_CHANNEL_NUM)
 				goto next;
 			puh->len = payload_len;
-			data_list = sdiohal_get_rx_mbuf_node(1);
-			if (!data_list)
-				return -ENOMEM;
-			data_list->mbuf_head = data_list->mbuf_tail;
-			data_list->mbuf_head->buf = p;
-			data_list->mbuf_head->len = payload_len;
-			data_list->node_num = 1;
+			ret = sdiohal_get_rx_mbuf_node(&data_list, 1);
+			if (ret)
+				return ret;
+			mbuf = data_list.mbuf_head;
+			mbuf->buf = p;
+			mbuf->len = payload_len;
 			p_data->frag_ctl.pagecnt_bias--;
 			p_data->rx_packer_cnt++;
-			sdiohal_data_list_assignment(data_list->mbuf_head, puh, channel);
-			kfree(data_list);
+			sdiohal_data_list_assignment(mbuf, puh, channel);
 		}
 next:
 		/* Advance even when a packet belongs to an unknown channel. */
@@ -177,7 +176,7 @@ static void sdiohal_rx_wait(void)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
 
-	while (1) {
+	while (!READ_ONCE(p_data->exit_flag)) {
 		msleep(300);
 		if (WCN_CARD_EXIST(&p_data->xmit_cnt))
 			break;
@@ -193,7 +192,7 @@ int sdiohal_rx_thread(void *data)
 	unsigned int rx_dtbs = 0;
 	unsigned int valid_len = 0;
 	static char *rx_buf;
-	struct sdiohal_list_t *data_list = NULL;
+	struct sdiohal_list_t data_list;
 	struct timespec tm_begin, tm_end;
 	static long time_total_ns;
 	static int times_count;
@@ -209,7 +208,7 @@ int sdiohal_rx_thread(void *data)
 			sdiohal_rx_wait();
 		else
 			sdiohal_rx_down();
-		if (p_data->exit_flag)
+		if (READ_ONCE(p_data->exit_flag))
 			break;
 		if (!WCN_CARD_EXIST(&p_data->xmit_cnt)) {
 			sdiohal_err("%s line %d not have card\n",
@@ -227,6 +226,7 @@ int sdiohal_rx_thread(void *data)
 
 read_again:
 		getnstimeofday(&tm_begin);
+		rx_dtbs = 0;
 
 		if (p_data->adma_rx_enable) {
 			/* read len is packet num */
@@ -235,21 +235,19 @@ read_again:
 				      __func__, mbuf_num,
 				      p_data->adma_rx_enable);
 
-			data_list = sdiohal_get_rx_mbuf_list(mbuf_num);
-			if (!data_list) {
-				sdiohal_err("sdiohal_get_rx_mbuf_list fail\n");
+			ret = sdiohal_get_rx_mbuf_list(&data_list, mbuf_num);
+			if (ret) {
+				sdiohal_err("sdiohal_get_rx_mbuf_list failed: %d\n", ret);
 				msleep(100);
 				goto submit_list;
 			}
-			if (p_data->irq_type == SDIOHAL_RX_POLLING)
-				memset(p_data->dtbs_buf, 0x0,
-				       SDIOHAL_DTBS_BUF_SIZE);
-			ret = sdiohal_adma_pt_read(data_list);
-			if (ret != 0) {
+			ret = sdiohal_adma_pt_read(&data_list);
+			if (ret) {
 				sdiohal_err("adma read fail ret:%d\n", ret);
-				rx_dtbs = 0;
-				if (p_data->irq_type != SDIOHAL_RX_POLLING)
-					goto submit_list;
+				sdiohal_rx_list_free(data_list.mbuf_head,
+						     data_list.mbuf_tail,
+						     data_list.node_num);
+				goto submit_list;
 			}
 			rx_dtbs =  *((unsigned int *)(p_data->dtbs_buf
 				   + (SDIOHAL_DTBS_BUF_SIZE - 4)));
@@ -257,9 +255,7 @@ read_again:
 				    + (SDIOHAL_DTBS_BUF_SIZE - 8)));
 			sdiohal_debug("%s rx_pac_num:%d, valid len:%d\n",
 				      __func__, rx_dtbs, valid_len);
-			sdiohal_rx_list_parser(data_list, valid_len);
-			kfree(data_list);
-			data_list = NULL;
+			sdiohal_rx_list_parser(&data_list, valid_len);
 		} else {
 			unsigned int alloc_size;
 
@@ -283,18 +279,18 @@ read_again:
 			}
 
 			ret = sdiohal_sdio_pt_read(rx_buf, read_len);
-			if (ret != 0) {
+			if (ret) {
 				sdiohal_err("sdio pt read fail ret:%d\n", ret);
-				rx_dtbs = 0;
-				if (p_data->irq_type != SDIOHAL_RX_POLLING)
-					goto submit_list;
+				goto submit_list;
 			}
 			rx_dtbs = *((unsigned int *)(rx_buf + (read_len - 4)));
 			valid_len =
 				*((unsigned int *)(rx_buf + (read_len - 8)));
 			sdiohal_debug("%s rx_dtbs:%d,valid len:%d\n",
 				      __func__, rx_dtbs, valid_len);
-			sdiohal_rx_buf_parser(rx_buf, valid_len, read_len - 8);
+			ret = sdiohal_rx_buf_parser(rx_buf, valid_len, read_len - 8);
+			if (unlikely(ret))
+				pr_err_ratelimited("sdiohal: SDMA RX parse failed: %d\n", ret);
 		}
 
 submit_list:

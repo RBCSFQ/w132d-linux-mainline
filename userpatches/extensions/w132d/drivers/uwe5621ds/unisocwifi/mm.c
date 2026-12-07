@@ -105,8 +105,7 @@ static inline struct sk_buff *mm_build_skb(void *data, int len, int buffer_type)
 	return build_skb(data, (buffer_type ? len : 0));
 }
 
-static struct sk_buff
-*mm_data2skb_process(struct sprdwl_mm *mm_entry, void *data, int len)
+static struct sk_buff *mm_data2skb_copy(const void *data, int len)
 {
 	struct sk_buff *skb = NULL;
 
@@ -382,57 +381,32 @@ static int mm_buffer_unlink(struct sprdwl_mm *mm_entry,
 	return len;
 }
 
-inline bool is_compound_data(struct sprdwl_mm *mm_entry, void *data)
-{
-	struct rx_msdu_desc *msdu_desc =
-		(struct rx_msdu_desc *)(data + mm_entry->hif_offset);
-
-	wl_debug("%s: short_pkt_num: %d\n", __func__, msdu_desc->short_pkt_num);
-
-	return (msdu_desc->short_pkt_num > 1);
-}
-
 static void
 mm_compound_data_process(struct sprdwl_mm *mm_entry, void *compound_data,
 			 int total_len, int buffer_type)
 {
-#define ALIGN_8BYTE(a) (((a) + 7) & ~7)
-	void *pos_data = NULL;
-	int num = 0, msdu_len = 0, len = 0;
-	struct sk_buff *skb = NULL;
+	struct rx_msdu_desc *desc = compound_data + mm_entry->hif_offset;
+	int num = desc->short_pkt_num;
 	struct sprdwl_rx_if *rx_if =
 			container_of(mm_entry, struct sprdwl_rx_if, mm_entry);
 
-	wl_debug("%s: num: %d, total_len: %d\n", __func__, num, total_len);
-
-	pos_data = compound_data + mm_entry->hif_offset;
-	total_len -= mm_entry->hif_offset;
-	num = ((struct rx_msdu_desc *)pos_data)->short_pkt_num;
-
 	while (num--) {
-		msdu_len = msdu_total_len((struct rx_msdu_desc *)pos_data);
-		len += ALIGN_8BYTE(msdu_len);
-		if (unlikely(len > total_len)) {
-			wl_err("%s: total_len:%d < len:%d, leave %d pkts\n",
-			       __func__, total_len, len, (num + 1));
+		struct sk_buff *skb;
+		int msdu_len, stride;
+
+		if (!sprdwl_rx_msdu_fits(desc, total_len))
 			break;
-		}
-
-		wl_debug("%s: msdu_len: %d, len: %d\n",
-			 __func__, msdu_len, len);
-
-		skb = mm_data2skb_process(mm_entry, pos_data, msdu_len);
-		if (unlikely(!skb)) {
-			wl_err("%s: alloc skb fail, leave %d pkts\n",
-			       __func__, (num + 1));
+		msdu_len = msdu_total_len(desc);
+		skb = mm_data2skb_copy(desc, msdu_len);
+		if (unlikely(!skb))
 			break;
-		}
-
 		sprdwl_rx_process(rx_if, skb);
 
-		pos_data = (unsigned char *)pos_data +
-			ALIGN_8BYTE(msdu_len + sizeof(struct rx_mh_desc));
-		skb = NULL;
+		stride = ALIGN(msdu_len + sizeof(struct rx_mh_desc), 8);
+		if (stride > total_len)
+			break;
+		desc = (void *)desc + stride;
+		total_len -= stride;
 	}
 
 	sprdwl_free_data(compound_data, buffer_type);
@@ -441,61 +415,41 @@ mm_compound_data_process(struct sprdwl_mm *mm_entry, void *compound_data,
 static void mm_normal_data_process(struct sprdwl_mm *mm_entry,
 				   void *data, int len, int buffer_type)
 {
-	int skb_len = 0;
-	unsigned short csum = 0;
-	bool free_data = false;
-	struct sk_buff *skb = NULL;
+	int copy_len, skb_len;
+	unsigned short csum;
+	struct sk_buff *skb;
 	struct rx_msdu_desc *msdu_desc =
 		(struct rx_msdu_desc *)(data + mm_entry->hif_offset);
 	struct sprdwl_rx_if *rx_if =
 			container_of(mm_entry, struct sprdwl_rx_if, mm_entry);
 
-	if (unlikely(len < sizeof(struct rx_msdu_desc))) {
-		wl_err("%s: data len is %d, too short\n",
-		       __func__, len);
-		free_data = true;
-	} else {
-		csum = get_sdio_data_csum((void *)rx_if->intf, data);
-		skb_len = SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) +
-			  SKB_DATA_ALIGN(msdu_total_len(msdu_desc) +
-					 mm_entry->hif_offset);
-
-		/*0: sdma, 1: adma*/
-		if (sprdwcn_bus_get_rx_mode() == 1) {
-			if (likely(skb_len <= len)) {
-				/* Use len instead of skb_len
-				 * because we could reserve more tailroom
-				 */
-
-				skb = mm_build_skb(data, skb_len, buffer_type);
-			} else {
-				/* Should not happen */
-				wl_err("%s: data len is %d, skb need %d\n",
-						__func__, len, skb_len);
-				skb = mm_data2skb_process(mm_entry, data,
-						SKB_WITH_OVERHEAD(skb_len));
-				free_data = true;
-			}
-		} else {
-			skb = mm_data2skb_process(mm_entry, data, SKB_WITH_OVERHEAD(skb_len));
-			free_data = true;
-		}
-
-		if (unlikely(!skb)) {
-			wl_err("%s: alloc skb fail\n", __func__);
-			free_data = true;
-		} else {
-			skb_reserve(skb, mm_entry->hif_offset);
-
-			if (likely(fill_skb_csum(skb, csum) >= 0))
-				sprdwl_rx_process(rx_if, skb);
-			else /* checksum error, free skb */
-				dev_kfree_skb(skb);
-		}
+	if (!sprdwl_rx_msdu_fits(msdu_desc, len)) {
+		sprdwl_free_data(data, buffer_type);
+		return;
 	}
 
-	if (free_data)
+	csum = get_sdio_data_csum(rx_if->intf, data, len);
+	copy_len = mm_entry->hif_offset + msdu_total_len(msdu_desc);
+	skb_len = SKB_DATA_ALIGN(copy_len) +
+		  SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+
+	/* len counts bytes after the transport header. SDMA copies no padding. */
+	if (sprdwcn_bus_get_rx_mode() == 1 && skb_len <= len) {
+		skb = mm_build_skb(data, skb_len, buffer_type);
+		if (!skb)
+			sprdwl_free_data(data, buffer_type);
+	} else {
+		skb = mm_data2skb_copy(data, copy_len);
 		sprdwl_free_data(data, buffer_type);
+	}
+	if (!skb)
+		return;
+
+	skb_reserve(skb, mm_entry->hif_offset);
+	if (likely(fill_skb_csum(skb, csum) >= 0))
+		sprdwl_rx_process(rx_if, skb);
+	else
+		dev_kfree_skb(skb);
 }
 
 
@@ -580,7 +534,14 @@ void mm_mh_data_event_process(struct sprdwl_mm *mm_entry, void *data,
 void mm_mh_data_process(struct sprdwl_mm *mm_entry, void *data,
 			int len, int buffer_type)
 {
-	if (is_compound_data(mm_entry, data))
+	struct rx_msdu_desc *desc = data + mm_entry->hif_offset;
+
+	if (len < (int)sizeof(*desc)) {
+		sprdwl_free_data(data, buffer_type);
+		return;
+	}
+
+	if (desc->short_pkt_num > 1)
 		mm_compound_data_process(mm_entry, data, len, buffer_type);
 	else
 		mm_normal_data_process(mm_entry, data, len, buffer_type);

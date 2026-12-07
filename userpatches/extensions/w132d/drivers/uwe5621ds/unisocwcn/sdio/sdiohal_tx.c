@@ -190,7 +190,7 @@ int sdiohal_tx_thread(void *data)
 	while (1) {
 		/* Wait the semaphore */
 		sdiohal_tx_down();
-		if (p_data->exit_flag)
+		if (READ_ONCE(p_data->exit_flag))
 			break;
 		if (!WCN_CARD_EXIST(&p_data->xmit_cnt)) {
 			sdiohal_err("%s line %d not have card\n",

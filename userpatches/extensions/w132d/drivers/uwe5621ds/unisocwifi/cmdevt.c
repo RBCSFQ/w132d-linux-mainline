@@ -419,7 +419,7 @@ struct sprdwl_msg_buf *__sprdwl_cmd_getbuf(struct sprdwl_priv *priv,
 	if (cmd_id >= WIFI_CMD_OPEN) {
 		vif = ctx_id_to_vif(priv, ctx_id);
 		if (!vif)
-			wl_err("%s cant't get vif, ctx_id: %d\n",
+			wl_debug("%s cant't get vif, ctx_id: %d\n",
 			       __func__, ctx_id);
 		else
 			mode =  vif->mode;
@@ -565,8 +565,8 @@ int sprdwl_cmd_send_recv(struct sprdwl_priv *priv,
 
 	ret = sprdwl_api_available_check(priv, msg);
 	if (ret || sprdwl_cmd_lock(cmd)) {
-		sprdwl_intf_free_msg_buf(priv, msg);
 		kfree(msg->tran_data);
+		sprdwl_intf_free_msg_buf(priv, msg);
 		if (rlen)
 			*rlen = 0;
 		if (ret)
@@ -617,7 +617,7 @@ int sprdwl_cmd_send_recv(struct sprdwl_priv *priv,
 		}
 	} else {
 		wl_err("ctx_id:%d cmd: %s[%d] rsp timeout (mstime = %d), num=%d\n",
-		       ctx_id, cmd2str(cmd_id), cmd_id, le32_to_cpu(hdr->mstime),
+		       ctx_id, cmd2str(cmd_id), cmd_id, cmd->mstime,
 		       tx_msg->cmd_send);
 		if (cmd_id == WIFI_CMD_CLOSE) {
 			sprdwl_atcmd_assert(priv, ctx_id, cmd_id, CMD_RSP_TIMEOUT_ERROR);
@@ -2324,6 +2324,7 @@ int sprdwl_xmit_data2cmd(struct sk_buff *skb, struct net_device *ndev)
 	u8 *temp_flag = "01234";
 	struct tx_msdu_dscr *dscr;
 	struct sprdwl_cmd *cmd = &g_sprdwl_cmd;
+	int ret;
 
 	if (unlikely(atomic_read(&cmd->refcnt) > 0)) {
 		wl_err("%s, cmd->refcnt = %d, Try later again\n",
@@ -2331,7 +2332,8 @@ int sprdwl_xmit_data2cmd(struct sk_buff *skb, struct net_device *ndev)
 		return -EAGAIN;
 	}
 
-	if (skb->protocol == cpu_to_be16(ETH_P_PAE)) {
+	if (skb->protocol == cpu_to_be16(ETH_P_PAE) &&
+	    skb->len >= ETH_HLEN + sizeof(struct sprdwl_eap_hdr)) {
 		u8 *data = (u8 *)(skb->data) + sizeof(struct ethhdr);
 		struct sprdwl_eap_hdr *eap = (struct sprdwl_eap_hdr *)data;
 
@@ -2371,7 +2373,9 @@ int sprdwl_xmit_data2cmd(struct sk_buff *skb, struct net_device *ndev)
 	memcpy(msg->data, skb->data, skb->len);
 	dev_kfree_skb(skb);
 
-	return sprdwl_cmd_send_to_ic(vif->priv, msg);
+	ret = sprdwl_cmd_send_to_ic(vif->priv, msg);
+	/* Reserve -EAGAIN for the case where the caller still owns the skb. */
+	return ret == -EAGAIN ? -EIO : ret;
 }
 
 int sprdwl_xmit_data2cmd_wq(struct sk_buff *skb, struct net_device *ndev)

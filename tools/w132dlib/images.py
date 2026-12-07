@@ -311,7 +311,7 @@ def verify_image(path, lock, destination):
         release = debian_release(lock)
         check_debian_release(root, release)
         check_apt_sources(root, lock["repository"], release)
-        firmware = root / "lib/firmware/uwe5622/wcnmodem-marlin3e.bin"
+        firmware = root / "lib/firmware/uwe5621ds/wcnmodem-marlin3e.bin"
         require(
             sha256(firmware) == lock["blobs"]["wcn"]["sha256"],
             "Image firmware mismatch",

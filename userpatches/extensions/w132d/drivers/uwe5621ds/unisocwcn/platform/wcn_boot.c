@@ -425,20 +425,21 @@ EXPORT_SYMBOL_GPL(marlin_get_bt_wl_wake_host_en);
  * 0: read chipid fail or not unisoc module
  */
 #define WCN_CHIPID_MASK (0xFFFFF000)
-unsigned int marlin_get_wcn_chipid(void)
+static unsigned int marlin_read_wcn_chipid(bool refresh)
 {
+	static u32 cached_chip_id;
+	u32 chip_id = READ_ONCE(cached_chip_id);
 	int ret;
-	static unsigned long int chip_id;
 #ifdef CONFIG_WCN_USB
 	return MARLIN3E_AA_CHIPID;
 #endif
-	if (likely(chip_id))
+	if (!refresh && chip_id)
 		return chip_id;
 
 	WCN_DEBUG("%s enter.\n", __func__);
 
 #ifndef CONFIG_CHECK_DRIVER_BY_CHIPID
-	ret = sprdwcn_bus_reg_read(CHIPID_REG, &chip_id, 4);
+	ret = sprdwcn_bus_reg_read(CHIPID_REG, &chip_id, sizeof(chip_id));
 	if (ret < 0) {
 		WCN_ERR("marlin read chip ID fail, ret=%d\n", ret);
 		return 0;
@@ -446,7 +447,7 @@ unsigned int marlin_get_wcn_chipid(void)
 
 #else
 	/* At first, read Marlin3E chipid register. */
-	ret = sprdwcn_bus_reg_read(CHIPID_REG_M3E, &chip_id, 4);
+	ret = sprdwcn_bus_reg_read(CHIPID_REG_M3E, &chip_id, sizeof(chip_id));
 	if (ret < 0) {
 		WCN_ERR("read marlin3E chip id fail, ret=%d\n", ret);
 		return 0;
@@ -454,16 +455,22 @@ unsigned int marlin_get_wcn_chipid(void)
 
 	/* If it is not Marlin3E, then read Marlin3 chipid register. */
 	if ((chip_id & WCN_CHIPID_MASK) != MARLIN3E_AA_CHIPID) {
-		ret = sprdwcn_bus_reg_read(CHIPID_REG_M3_M3L, &chip_id, 4);
+		ret = sprdwcn_bus_reg_read(CHIPID_REG_M3_M3L, &chip_id, sizeof(chip_id));
 		if (ret < 0) {
 			WCN_ERR("read marlin3 chip id fail, ret=%d\n", ret);
 			return 0;
 		}
 	}
 #endif
-	WCN_INFO("%s: chipid: 0x%lx\n", __func__, chip_id);
+	WRITE_ONCE(cached_chip_id, chip_id);
+	WCN_INFO("%s: chipid: 0x%x\n", __func__, chip_id);
 
 	return chip_id;
+}
+
+unsigned int marlin_get_wcn_chipid(void)
+{
+	return marlin_read_wcn_chipid(false);
 }
 EXPORT_SYMBOL_GPL(marlin_get_wcn_chipid);
 
@@ -3340,6 +3347,35 @@ static void set_wifipa_status(int subsys, int val)
 	}
 }
 
+#if defined(CONFIG_WCN_SDIO) && defined(CONFIG_RK_BOARD)
+#define CHIP_START_RETRIES 3
+/*
+ * Some boots the SDIO link comes up but the chip does not answer register
+ * reads (chip ID read times out with -110), and firmware loading then fails.
+ * A power cycle of the chip fixes it, so try that a few times here.
+ */
+static void chip_check_alive(void)
+{
+	int i;
+
+	/* Liveness requires a bus read even if we already know the chip ID. */
+	if (marlin_read_wcn_chipid(true))
+		return;
+
+	for (i = 1; i <= CHIP_START_RETRIES; i++) {
+		WCN_ERR("chip does not answer, resetting it (try %d of %d)\n",
+			i, CHIP_START_RETRIES);
+		if (sprdwcn_bus_hw_reset() < 0)
+			break;
+		if (marlin_read_wcn_chipid(true)) {
+			WCN_INFO("chip answers after reset\n");
+			return;
+		}
+	}
+	WCN_ERR("chip still does not answer after SDIO recovery\n");
+}
+#endif
+
 /*
  * RST_N (LOW)
  * VDDIO -> DVDD12/11 ->CHIP_EN ->DVDD_CORE(inner)
@@ -3349,6 +3385,10 @@ static void set_wifipa_status(int subsys, int val)
  */
 int chip_power_on(int subsys)
 {
+#ifndef CONFIG_WCN_PCIE
+	int ret;
+#endif
+
 	WCN_DEBUG("%s\n", __func__);
 
 #ifndef CONFIG_WCN_PCIE
@@ -3367,12 +3407,19 @@ int chip_power_on(int subsys)
 
 
 #ifndef CONFIG_WCN_PCIE
-	sprdwcn_bus_rescan();
+	ret = sprdwcn_bus_rescan();
+	if (ret) {
+		WCN_ERR("SDIO rescan failed: %d\n", ret);
+		return ret;
+	}
 	if (wait_for_completion_timeout(&marlin_dev->carddetect_done,
 		msecs_to_jiffies(CARD_DETECT_WAIT_MS)) == 0) {
 		WCN_ERR("wait SDIO rescan card time out\n");
-		return -1;
+		return -ETIMEDOUT;
 	}
+#if defined(CONFIG_WCN_SDIO) && defined(CONFIG_RK_BOARD)
+	chip_check_alive();
+#endif
 	loopcheck_first_boot_set();
 #ifdef CONFIG_MEM_PD
 	mem_pd_poweroff_deinit();
@@ -3528,6 +3575,7 @@ void marlin_schedule_download_wq(void)
 static int marlin_set_power(int subsys, int val)
 {
 	unsigned long timeleft;
+	int ret = 0;
 
 	WCN_DEBUG("mutex_lock\n");
 	mutex_lock(&marlin_dev->power_lock);
@@ -3558,8 +3606,9 @@ static int marlin_set_power(int subsys, int val)
 		marlin_dev->first_power_on_flag++;
 		if (marlin_dev->first_power_on_flag == 1) {
 			WCN_INFO("the first power on start\n");
-			if (chip_power_on(subsys) < 0) {
-				WCN_ERR("chip power on fail\n");
+			ret = chip_power_on(subsys);
+			if (ret) {
+				WCN_ERR("chip power on failed: %d\n", ret);
 				goto out;
 			}
 			set_wifipa_status(subsys, val);
@@ -3663,8 +3712,9 @@ static int marlin_set_power(int subsys, int val)
 		/* 5. when GNSS close, marlin close.no module to power on */
 		else {
 			WCN_INFO("no module to power on, start to power on\n");
-			if (chip_power_on(subsys) < 0) {
-				WCN_ERR("chip power on fail\n");
+			ret = chip_power_on(subsys);
+			if (ret) {
+				WCN_ERR("chip power on failed: %d\n", ret);
 				goto out;
 			}
 			set_wifipa_status(subsys, val);
@@ -3793,10 +3843,12 @@ out:
 	marlin_analog_power_enable(false);
 	chip_reset_release(0);
 	marlin_dev->power_state = 0;
+	if (marlin_dev->first_power_on_flag == 1)
+		marlin_dev->first_power_on_flag = 0;
 	WCN_DEBUG("mutex_unlock\n");
 	mutex_unlock(&marlin_dev->power_lock);
 
-	return -1;
+	return ret ?: -ETIMEDOUT;
 
 check_power_state_notify:
 	power_state_notify_or_not(subsys, val);
@@ -3932,7 +3984,9 @@ int marlin_reset_reg(void)
 	init_completion(&marlin_dev->carddetect_done);
 	marlin_reset(true);
 	mdelay(1);
-	sprdwcn_bus_rescan();
+	ret = sprdwcn_bus_rescan();
+	if (ret)
+		return ret;
 
 	ret = wait_for_completion_timeout(&marlin_dev->carddetect_done,
 		msecs_to_jiffies(CARD_DETECT_WAIT_MS));
@@ -3953,6 +4007,13 @@ EXPORT_SYMBOL_GPL(marlin_reset_reg);
 
 int start_marlin(u32 subsys)
 {
+#ifndef CONFIG_WCN_PCIE
+	int ret;
+#endif
+
+	if (!marlin_dev)
+		return -ENODEV;
+
 #ifdef CONFIG_WCN_PCIE
 	WCN_INFO("%s [%s],power_status=%ld\n", __func__, strno(subsys),
 		 marlin_dev->power_state);
@@ -3986,19 +4047,21 @@ int start_marlin(u32 subsys)
 			/* not need write cali */
 			marlin_dev->wifi_need_download_ini_flag = 2;
 	}
-	marlin_set_power(subsys, true);
-
+	ret = marlin_set_power(subsys, true);
 #ifdef CONFIG_MEM_PD
-	return mem_pd_mgr(subsys, true);
-#else
-	return 0;
+	if (!ret)
+		ret = mem_pd_mgr(subsys, true);
 #endif
+	return ret;
 #endif
 }
 EXPORT_SYMBOL_GPL(start_marlin);
 
 int stop_marlin(u32 subsys)
 {
+	if (!marlin_dev)
+		return -ENODEV;
+
 #ifndef CONFIG_WCN_PCIE
 	if (sprdwcn_bus_get_carddump_status() != 0) {
 		WCN_ERR("%s SDIO card dump\n", __func__);
@@ -4033,6 +4096,7 @@ static void marlin_power_wq(struct work_struct *work)
 static void marlin_reset_notify_init(void);
 static int marlin_probe(struct platform_device *pdev)
 {
+	int ret;
 #ifdef CONFIG_WCN_PMIC
 	struct device_node *regmap_np;
 	struct platform_device *pdev_regmap = NULL;
@@ -4046,6 +4110,7 @@ static int marlin_probe(struct platform_device *pdev)
 			PACKET_SIZE, GFP_KERNEL);
 	if (marlin_dev->write_buffer == NULL) {
 		devm_kfree(&pdev->dev, marlin_dev);
+		marlin_dev = NULL;
 		WCN_ERR("marlin_probe write buffer low memory\n");
 		return -ENOMEM;
 	}
@@ -4071,7 +4136,17 @@ static int marlin_probe(struct platform_device *pdev)
 	wcn_bus_init();
 	sprdwcn_bus_register_rescan_cb(marlin_scan_finish);
 	/* sdiom_init or pcie_init */
-	sprdwcn_bus_preinit();
+	ret = sprdwcn_bus_preinit();
+	if (ret) {
+		wcn_bus_deinit();
+#ifdef CONFIG_WCN_SLP
+		slp_mgr_deinit();
+#endif
+		marlin_gpio_free(pdev);
+		mutex_destroy(&marlin_dev->power_lock);
+		marlin_dev = NULL;
+		return ret;
+	}
 #ifndef CONFIG_WCN_PCIE
 #ifdef CONFIG_WCN_SDIO
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)

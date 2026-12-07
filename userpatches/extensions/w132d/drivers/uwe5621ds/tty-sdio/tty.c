@@ -264,15 +264,25 @@ static void mtty_hci_rx(struct mbuf_t *head, int num)
 	int i;
 
 	for (i = 0; i < num && mbuf; i++, mbuf = mbuf->next) {
-		const u8 *buf = (const u8 *)mbuf->buf;
+		const struct sdio_puh_t *puh = (const void *)mbuf->buf;
+		unsigned int trailer_len = 0;
 		unsigned int len;
 
-		if (!buf || !mbuf->len)
+		if (!puh || !mbuf->len) {
+			sprd_hci_rx_error();
 			continue;
-		len = ((buf[2] & 0x7f) << 9) | (buf[1] << 1) | (buf[0] >> 7);
-		if (len > mbuf->len)
+		}
+#ifndef CONFIG_SDIOM
+		/* The SDIO RX parser includes the checksum trailer in puh->len. */
+		if (puh->check_sum)
+			trailer_len = sizeof(u16);
+#endif
+		len = puh->len;
+		if (len > mbuf->len || len <= trailer_len) {
+			sprd_hci_rx_error();
 			continue;
-		sprd_hci_recv(buf + BT_SDIO_HEAD_LEN, len);
+		}
+		sprd_hci_recv(mbuf->buf + BT_SDIO_HEAD_LEN, len - trailer_len);
 	}
 }
 
@@ -368,19 +378,23 @@ static int mtty_rx_cb(int chn, struct mbuf_t *head, struct mbuf_t *tail, int num
 
 static int mtty_tx_cb(int chn, struct mbuf_t *head, struct mbuf_t *tail, int num)
 {
+	struct mbuf_t *pos = head;
+	int ret;
 	int i;
-	struct mbuf_t *pos = NULL;
-	BT_VER("%s channel: %d, head: %p, tail: %p num: %d\n", __func__, chn, head, tail, num);
-	pos = head;
+
 	for (i = 0; i < num; i++, pos = pos->next) {
 		kfree(pos->buf);
 		pos->buf = NULL;
 	}
-	if ((sprdwcn_bus_list_free(chn, head, tail, num)) == 0) {
-		BT_VER("%s sprdwcn_bus_list_free() success\n", __func__);
+	ret = sprdwcn_bus_list_free(chn, head, tail, num);
+	if (ret) {
+		pr_err_ratelimited("Bluetooth SDIO TX buffer release failed: %d\n", ret);
+		return ret;
+	}
+
+	/* Each enqueued frame took one credit, even when returned in a batch. */
+	for (i = 0; i < num; i++)
 		up(&sem_id);
-	} else
-		pr_err("%s sprdwcn_bus_list_free() fail\n", __func__);
 
 	return 0;
 }

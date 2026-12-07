@@ -22,6 +22,27 @@
       "commit": "8de11a017f7f05a82c77850f8322928cb6a3b70c",
       "path": "patch/misc/wireless-uwe5622"
     },
+    "reviewed_sources": [
+      {
+        "repository": "https://github.com/armbian/uwe5622",
+        "commit": "5c07ece40fdb6868fc6e013afb24c9fd02a3fb46",
+        "changes": [
+          "Synchronize Rockchip startup retries, SDIO buffer ownership and AT command cleanup (adb85e1, 3e15ff9, ef4ac08). Read the chip ID over SDIO on every startup check.",
+          "Synchronize connection state and BSS references, interface removal, 5 GHz SoftAP beacon channel, station counters and multicast filtering (d07ad7b, 86962d2, bd736e5, 92d51d4, 610fa78, 2c33687, e4035a8, 6a63872).",
+          "Synchronize transmit command handling, TCP ACK timeout and logging defaults (3b713f8, 11d0a86, abab6e0, 7abc603, a7f9483, 1baa9d7)."
+        ]
+      },
+      {
+        "repository": "https://github.com/CoreELEC/uwe5621ds",
+        "commit": "c8848ee7749e19a2fcc21630a5de54991a0c34e6",
+        "pull_request": "https://github.com/CoreELEC/uwe5621ds/pull/1",
+        "pull_request_commit": "72f33b7d9b6597406c3ffbab55d35ef5f6ee60a7",
+        "changes": [
+          "Adapt batched NAPI/GRO receive to W132D SDIO with an opt-in load parameter and standard netdev init, open, stop and uninit hooks.",
+          "Copy only actual SDMA payload bytes, skip disabled management frame logs, and validate MSDU lengths, checksums and fragment reassembly (6da790b, fb8590b)."
+        ]
+      }
+    ],
     "changes": [
       "W132D native HCI transport and Marlin3E-only Park policy quirk.",
       "Restore vendor setup on every Bluetooth power cycle; synchronize RX, reset notifications and SDIO callbacks with teardown, and unwind failed transport initialization.",
@@ -29,6 +50,7 @@
       "Management key storage and bounds checks; install IGTK independently of data keys and preserve data cipher state.",
       "Initialize Wi-Fi RX/TX before publishing channels, unwind allocation failures, and drain queued SDIO TX before teardown.",
       "Handle every Bluetooth SDIO block with unsigned lengths; guard legacy WoBLE parsing and payload sizes, and defer HCI recovery until BSP reset completes.",
+      "Restore a Bluetooth TX credit for each returned SDIO buffer, strip SDIO checksum trailers before HCI reassembly, and preserve HCI framing when an RX allocation fails.",
       "Validate firmware ownership, short reads and packed image tables; preserve function-mask offsets when reloading a selected image.",
       "Synchronize legacy reset callbacks with owner removal; return Wi-Fi TX nodes synchronously and stop the sender before channel rollback.",
       "Bound Wi-Fi command and connection event parsing by received payload lengths; reject invalid peer indices and bound normal SDIO RX traversal.",
@@ -41,9 +63,11 @@
       "Restore IPv4 ARP offload after association, adapted from armbian/uwe5622 d2d6bc45c5ef9cefdd53e6c51cec3ba948b84972.",
       "Avoid waiting for loopcheck work from that same work item, adapted from armbian/uwe5622 aa33e85e511fc9e63eafecc91e4f78ae730046c9.",
       "Omit unused embedded USB firmware and vendor utility programs.",
-      "Use the UWE5621DS source directory and board Kconfig option; preserve wire identifiers and module ABI."
+      "Use cfg80211 registration and teardown under the wiphy lock. Cancel queued interface work and drain only references to the interface being removed.",
+      "Send each multicast filter update from its own address snapshot.",
+      "Use the UWE5621DS source directory and board Kconfig option.",
+      "Build the W132D transport as uwe5621ds_bsp_sdio and install board firmware under /lib/firmware/uwe5621ds/."
     ],
-    "hardware": "UWE5621DS, as identified by the board maintainer",
-    "compatibility": "Preserve verified module ABI and firmware paths: uwe5622_bsp_sdio, sprdwl_ng, sprdbt_tty. The maintained source directory and board option identify UWE5621DS."
+    "hardware": "UWE5621DS, as identified by the board maintainer"
   }
 }

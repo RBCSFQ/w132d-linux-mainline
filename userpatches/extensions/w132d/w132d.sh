@@ -77,7 +77,7 @@ function post_create_partitions__w132d() {
 
 function post_family_tweaks_bsp__w132d() {
 	rsync -a --exclude=__pycache__ --exclude=.DS_Store "${USERPATCHES_PATH}/overlay/bsp-cli/" "${destination}/"
-	install -Dm644 "${W132D_EXT}/inputs/wcn" "${destination}/usr/lib/firmware/uwe5622/wcnmodem-marlin3e.bin"
+	install -Dm644 "${W132D_EXT}/inputs/wcn" "${destination}/usr/lib/firmware/uwe5621ds/wcnmodem-marlin3e.bin"
 	postinst_functions+=(w132d_board_postinst)
 	postrm_functions+=(w132d_board_postrm)
 	artifact_package_hook_helper_board_side_functions "prerm" w132d_board_prerm

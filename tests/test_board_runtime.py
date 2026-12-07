@@ -256,12 +256,14 @@ class ImageChecks(unittest.TestCase):
         (getty / 'serial-getty@ttyS0.service').symlink_to('/' + str(template.relative_to(self.root)))
         images.check_board_runtime(self.root)
         firmware = self.root / 'usr/lib/firmware/wifi_56630001_3ant.ini'
+        expected_target = Path('uwe5621ds/wifi_56630001_3ant.ini')
+        self.assertEqual(firmware.readlink(), expected_target)
         firmware.unlink()
         firmware.symlink_to('missing.ini')
         with self.assertRaisesRegex(ValueError, 'broken symlink'):
             images.check_board_runtime(self.root)
         firmware.unlink()
-        firmware.symlink_to('uwe5622/wifi_56630001_3ant.ini')
+        firmware.symlink_to(expected_target)
         (self.root / 'usr/bin/python3').chmod(0o644)
         with self.assertRaisesRegex(ValueError, 'Missing service executable'):
             images.check_board_runtime(self.root)

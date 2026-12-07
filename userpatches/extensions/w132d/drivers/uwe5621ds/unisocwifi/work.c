@@ -16,6 +16,7 @@
 
 #include <linux/inetdevice.h>
 #include "sprdwl.h"
+#include "cfg80211.h"
 #include "work.h"
 #include "rx_msg.h"
 #include "tx_msg.h"
@@ -47,6 +48,8 @@ static struct sprdwl_work *sprdwl_get_work(struct sprdwl_priv *priv)
 		sprdwl_work = list_first_entry(&priv->work_list,
 					       struct sprdwl_work, list);
 		list_del(&sprdwl_work->list);
+		if (sprdwl_work->vif)
+			refcount_inc(&sprdwl_work->vif->ref);
 	}
 	spin_unlock_bh(&priv->work_lock);
 
@@ -74,10 +77,13 @@ static void sprdwl_notify_ipv4(struct sprdwl_vif *vif)
 		sprdwl_notify_ip(vif->priv, vif->ctx_id, SPRDWL_IPV4, (u8 *)&address);
 }
 
+#define SPRDWL_RX_MODE_MULTICAST	1
+
 static void sprdwl_do_work(struct work_struct *work)
 {
 	struct sprdwl_work *sprdwl_work;
 	struct sprdwl_reg_mgmt *reg_mgmt;
+	struct sprdwl_mc_filter *filter;
 	struct sprdwl_tdls_work *tdls;
 	struct sprdwl_assert_info *assert_info;
 	struct sprdwl_vif *vif;
@@ -108,11 +114,10 @@ static void sprdwl_do_work(struct work_struct *work)
 						     sprdwl_work->len);
 			break;
 		case SPRDWL_WORK_MC_FILTER:
-			if (vif->mc_filter->mc_change)
-				sprdwl_set_mc_filter(priv, vif->ctx_id,
-						     vif->mc_filter->subtype,
-						     vif->mc_filter->mac_num,
-						     vif->mc_filter->mac_addr);
+			filter = (void *)sprdwl_work->data;
+			sprdwl_set_mc_filter(priv, vif->ctx_id,
+					     SPRDWL_RX_MODE_MULTICAST,
+					     filter->count, (u8 *)filter->addresses);
 			break;
 		case SPRDWL_WORK_NOTIFY_IP:
 			sprdwl_notify_ip(priv, vif->ctx_id, SPRDWL_IPV6,
@@ -182,6 +187,7 @@ static void sprdwl_do_work(struct work_struct *work)
 			break;
 		}
 
+		sprdwl_put_vif(vif);
 		kfree(sprdwl_work);
 	}
 }
@@ -190,11 +196,14 @@ void sprdwl_queue_work(struct sprdwl_priv *priv,
 		       struct sprdwl_work *sprdwl_work)
 {
 	spin_lock_bh(&priv->work_lock);
+	if (sprdwl_work->vif && sprdwl_work->vif->removing) {
+		spin_unlock_bh(&priv->work_lock);
+		kfree(sprdwl_work);
+		return;
+	}
 	list_add_tail(&sprdwl_work->list, &priv->work_list);
+	queue_work(priv->common_workq, &priv->work);
 	spin_unlock_bh(&priv->work_lock);
-
-	if (!work_pending(&priv->work))
-		queue_work(priv->common_workq, &priv->work);
 }
 
 void sprdwl_queue_ipv4_notify(struct sprdwl_vif *vif)
@@ -210,11 +219,12 @@ void sprdwl_queue_ipv4_notify(struct sprdwl_vif *vif)
 	sprdwl_queue_work(vif->priv, work);
 }
 
-void sprdwl_cancle_work(struct sprdwl_priv *priv, struct sprdwl_vif *vif)
+void sprdwl_cancel_vif_work(struct sprdwl_priv *priv, struct sprdwl_vif *vif)
 {
 	struct sprdwl_work *sprdwl_work, *pos;
 
 	spin_lock_bh(&priv->work_lock);
+	vif->removing = true;
 	list_for_each_entry_safe(sprdwl_work, pos, &priv->work_list, list) {
 		if (vif == sprdwl_work->vif) {
 			list_del(&sprdwl_work->list);
@@ -222,8 +232,6 @@ void sprdwl_cancle_work(struct sprdwl_priv *priv, struct sprdwl_vif *vif)
 		}
 	}
 	spin_unlock_bh(&priv->work_lock);
-
-	flush_work(&priv->work);
 }
 
 int sprdwl_init_work(struct sprdwl_priv *priv)

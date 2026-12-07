@@ -28,7 +28,8 @@ static struct rx_defrag_node
 		if ((pos_node->desc.sta_lut_index ==
 		     msdu_desc->sta_lut_index) &&
 		    (pos_node->desc.tid == msdu_desc->tid)) {
-			if ((pos_node->desc.seq_num == msdu_desc->seq_num) &&
+			if (!skb_queue_empty(&pos_node->skb_list) &&
+			    (pos_node->desc.seq_num == msdu_desc->seq_num) &&
 			    ((pos_node->last_frag_num + 1) ==
 			     msdu_desc->frag_num)) {
 				/* Node alive & fragment avail */
@@ -139,16 +140,23 @@ static struct sk_buff
 {
 	struct rx_defrag_node *node = NULL;
 	struct rx_msdu_desc *msdu_desc = (struct rx_msdu_desc *)pskb->data;
-	unsigned short offset = 0, frag_len = 0, frag_offset = 0;
+	unsigned int offset, frag_len, frag_offset;
+	unsigned int header_len = msdu_desc->snap_hdr_present ? ETH_HLEN : 2 * ETH_ALEN;
 	struct sk_buff *skb = NULL, *pos_skb = NULL;
 
+	if (msdu_desc->msdu_len < header_len) {
+		dev_kfree_skb(pskb);
+		return NULL;
+	}
+	frag_len = msdu_desc->msdu_len - header_len;
 	node = get_defrag_node(defrag_entry, msdu_desc);
 	if (node) {
+		if (frag_len > U16_MAX - node->msdu_len) {
+			skb_queue_purge(&node->skb_list);
+			dev_kfree_skb(pskb);
+			return NULL;
+		}
 		skb_queue_tail(&node->skb_list, pskb);
-		if (msdu_desc->snap_hdr_present)
-			frag_len = msdu_desc->msdu_len - ETH_HLEN;
-		else
-			frag_len = msdu_desc->msdu_len - 2*ETH_ALEN;
 		node->msdu_len += frag_len;
 
 		wl_debug("%s: more_frag_bit: %d, node msdu_len: %d\n",
@@ -219,6 +227,11 @@ struct sk_buff
 {
 	struct rx_msdu_desc *msdu_desc = (struct rx_msdu_desc *)pskb->data;
 	struct sk_buff *skb = NULL;
+
+	if (!sprdwl_rx_msdu_fits(msdu_desc, skb_tailroom(pskb))) {
+		dev_kfree_skb(pskb);
+		return NULL;
+	}
 
 	if (!msdu_desc->frag_num && !msdu_desc->more_frag_bit)
 		skb = pskb;

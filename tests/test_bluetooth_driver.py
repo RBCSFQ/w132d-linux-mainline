@@ -169,7 +169,7 @@ int main(void) {
 '''
         execute(code)
 
-    def test_fragmented_receive_is_cleared_on_close_reset_and_unregister(self):
+    def test_h4_receive_survives_frame_drops_and_lifecycle_transitions(self):
         code = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -181,7 +181,7 @@ int main(void) {
 typedef uint8_t u8;
 typedef struct { u8 b[6]; } bdaddr_t;
 struct device { int unused; };
-struct sk_buff { unsigned int len; u8 data[4096]; u8 type; };
+struct sk_buff { unsigned int len, capacity; u8 type, data[]; };
 struct hci_dev {
     void *drvdata; unsigned long flags; unsigned int quirks; int bus;
     const char *name;
@@ -200,7 +200,7 @@ struct hci_dev {
 #define HCI_ACL_HDR_SIZE 4
 #define HCI_SCO_HDR_SIZE 3
 #define HCI_ISO_HDR_SIZE 4
-#define HCI_MAX_FRAME_SIZE 4096
+#define HCI_MAX_FRAME_SIZE 1028
 #define GFP_ATOMIC 0
 #define GFP_KERNEL 0
 #define ENOMEM 12
@@ -220,16 +220,35 @@ struct hci_acl_hdr { uint16_t handle, dlen; };
 struct hci_sco_hdr { uint16_t handle; u8 dlen; };
 struct hci_iso_hdr { uint16_t handle, dlen; };
 static int packets, resets, allocations, setups;
+static bool fail_allocation;
 static void *kzalloc(size_t n, int flags) { (void)flags; return calloc(1,n); }
 static void kfree(void *p) { free(p); }
-static struct sk_buff *bt_skb_alloc(int n,int flags) { (void)n; (void)flags; allocations++; return calloc(1,sizeof(struct sk_buff)); }
+static struct sk_buff *bt_skb_alloc(int len, int flags) {
+    if (fail_allocation) {
+        fail_allocation = false;
+        return NULL;
+    }
+    struct sk_buff *skb = calloc(1, sizeof(*skb) + len);
+    assert(skb);
+    skb->capacity = len;
+    allocations++;
+    return skb;
+}
 static void kfree_skb(struct sk_buff *s) { if(s) { allocations--; free(s); } }
-static unsigned int skb_tailroom(struct sk_buff *s) { return sizeof(s->data)-s->len; }
-static void skb_put_data(struct sk_buff *s,const void *p,int n) { memcpy(s->data+s->len,p,n); s->len+=n; }
+static void skb_put_data(struct sk_buff *skb, const void *data, unsigned int len) {
+    assert(len <= skb->capacity - skb->len);
+    memcpy(skb->data + skb->len, data, len);
+    skb->len += len;
+}
 static void *hci_get_drvdata(struct hci_dev *h) { return h->drvdata; }
 static void hci_set_drvdata(struct hci_dev *h,void *p) { h->drvdata=p; }
 static bool test_bit(int n,unsigned long *flags) { return *flags & (1UL<<n); }
-static void hci_recv_frame(struct hci_dev *h,struct sk_buff *s) { (void)h; packets++; kfree_skb(s); }
+static int hci_recv_frame(struct hci_dev *h, struct sk_buff *skb) {
+    assert(skb->type == HCI_EVENT_PKT && skb->len == skb->capacity);
+    packets++;
+    kfree_skb(skb);
+    return 0;
+}
 static void hci_reset_dev(struct hci_dev *h) { (void)h; resets++; }
 static int start_marlin(int n) { (void)n; return 0; }
 static void stop_marlin(int n) { (void)n; }
@@ -248,7 +267,8 @@ static void hci_unregister_dev(struct hci_dev *h) { h->close(h); }
         code += '\nstatic void sprd_hci_pick_bdaddr(struct sprd_hci *sh) { (void)sh; }\n'
         for name in ('sprd_hci_open', 'sprd_hci_clear_rx', 'sprd_hci_close',
                      'sprd_hci_hdr_len', 'sprd_hci_payload_len', 'sprd_hci_recv',
-                     'sprd_hci_reset', 'sprd_hci_register', 'sprd_hci_unregister'):
+                     'sprd_hci_rx_error', 'sprd_hci_reset',
+                     'sprd_hci_register', 'sprd_hci_unregister'):
             code += function(source, name) + '\n'
         code += r'''
 static void power_on(struct hci_dev *h) {
@@ -277,6 +297,34 @@ int main(void) {
     sprd_hci_recv(event,sizeof(event)); assert(packets==1);
     h->close(h); power_on(h); assert(setups==3);
     sprd_hci_recv(event,sizeof(event)); assert(packets==2);
+
+    sprd_hci_recv(event, 1);
+    assert(!allocations);
+    sprd_hci_recv(event + 1, sizeof(event) - 1);
+    assert(packets == 3);
+
+    const u8 failed[] = {4, 14, 4, 0xaa, 0xbb};
+    const u8 next[] = {0xcc, 0xdd, 4, 14, 0};
+    fail_allocation = true;
+    sprd_hci_recv(failed, sizeof(failed));
+    assert(h->stat.err_rx == 1 && !allocations);
+    sprd_hci_recv(next, sizeof(next));
+    assert(packets == 4 && h->stat.err_rx == 1);
+
+    const u8 oversized_acl[] = {2, 0, 0, 1, 4};
+    u8 rest[1025 + sizeof(event)] = {0};
+    memcpy(rest + 1025, event, sizeof(event));
+    sprd_hci_recv(oversized_acl, sizeof(oversized_acl));
+    assert(h->stat.err_rx == 2 && !allocations);
+    sprd_hci_recv(rest, sizeof(rest));
+    assert(packets == 5 && h->stat.err_rx == 2);
+
+    sprd_hci_recv(first, sizeof(first));
+    sprd_hci_rx_error();
+    assert(h->stat.err_rx == 3 && !allocations);
+    sprd_hci_recv(event, sizeof(event));
+    assert(packets == 6);
+
     pthread_t thread; assert(!pthread_create(&thread,NULL,receive_thread,NULL));
     for (int i=0;i<1000;i++) { h->close(h); power_on(h); }
     sprd_hci_unregister(); atomic_store(&done,true); pthread_join(thread,NULL);

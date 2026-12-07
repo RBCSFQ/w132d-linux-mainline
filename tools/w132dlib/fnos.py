@@ -108,7 +108,7 @@ def build(lock, base_image, expected):
     for name in ("etc/apt", "usr/share/keyrings", "usr/lib/firmware"):
         shutil.copytree(overlay / name, root / name, dirs_exist_ok=True)
     files = fetch(lock)
-    firmware = root / "usr/lib/firmware/uwe5622/wcnmodem-marlin3e.bin"
+    firmware = root / "usr/lib/firmware/uwe5621ds/wcnmodem-marlin3e.bin"
     shutil.copy2(files["wcn"], firmware)
     image_dir = work / "fnnas-arm64"
     image_dir.mkdir(exist_ok=True)

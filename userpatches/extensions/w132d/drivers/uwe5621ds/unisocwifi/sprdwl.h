@@ -28,6 +28,8 @@
 #include <linux/workqueue.h>
 #include <linux/timer.h>
 #include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/refcount.h>
 #include <linux/spinlock.h>
 #include <linux/mutex.h>
 #include <net/if_inet6.h>
@@ -70,13 +72,6 @@
 #define FOUR_BYTES_ALIGN_OFFSET 3
 #endif
 
-struct sprdwl_mc_filter {
-	bool mc_change;
-	u8 subtype;
-	u8 mac_num;
-	DECLARE_FLEX_ARRAY(u8, mac_addr);
-};
-
 struct android_wifi_priv_cmd {
 	char *buf;
 	int used_len;
@@ -90,6 +85,9 @@ struct scan_result {
 };
 
 struct sprdwl_vif {
+	struct napi_struct rx_napi;
+	struct sk_buff_head rx_gro_queue;
+	bool rx_napi_enabled;
 	struct net_device *ndev;	/* Linux net device */
 	struct wireless_dev wdev;	/* Linux wireless device */
 	struct sprdwl_priv *priv;
@@ -97,10 +95,9 @@ struct sprdwl_vif {
 	char name[IFNAMSIZ];
 	enum sprdwl_mode mode;
 	struct list_head vif_node;	/* node for virtual interface list */
-	int ref;
-
-	/* multicast filter stuff */
-	struct sprdwl_mc_filter *mc_filter;
+	refcount_t ref;
+	struct completion refs_drained;
+	bool removing;			/* protected by priv->work_lock */
 
 	/* common stuff */
 	enum sm_state sm_state;
@@ -314,6 +311,13 @@ enum sprdwl_debug {
 };
 
 extern int sprdwl_debug_level;
+extern bool sprdwl_rx_gro;
+
+static inline bool sprdwl_sdio_rx_gro(const struct sprdwl_priv *priv)
+{
+	return sprdwl_rx_gro && priv->hw_type == SPRDWL_HW_SDIO;
+}
+
 extern struct device *sprdwl_dev;
 #define wl_debug(fmt, args...) \
 	do { \
@@ -403,7 +407,7 @@ void sprdwl_net_flowcontrl(struct sprdwl_priv *priv,
 struct wireless_dev *sprdwl_add_iface(struct sprdwl_priv *priv,
 				      const char *name,
 				      enum nl80211_iftype type, u8 *addr);
-int sprdwl_del_iface(struct sprdwl_priv *priv, struct sprdwl_vif *vif);
+void sprdwl_del_iface(struct sprdwl_vif *vif);
 struct sprdwl_priv *sprdwl_core_create(enum sprdwl_hw_type type,
 				       struct sprdwl_if_ops *ops);
 void sprdwl_core_free(struct sprdwl_priv *priv);

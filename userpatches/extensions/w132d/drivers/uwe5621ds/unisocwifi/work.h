@@ -59,6 +59,11 @@ struct sprdwl_reg_mgmt {
 	bool reg;
 };
 
+struct sprdwl_mc_filter {
+	u8 count;
+	u8 addresses[][ETH_ALEN];
+};
+
 struct sprdwl_data2mgmt {
 	struct sk_buff *skb;
 	struct net_device *ndev;
@@ -79,7 +84,7 @@ struct sprdwl_work *sprdwl_alloc_work(int len);
 void sprdwl_queue_work(struct sprdwl_priv *priv,
 		       struct sprdwl_work *sprdwl_work);
 void sprdwl_queue_ipv4_notify(struct sprdwl_vif *vif);
-void sprdwl_cancle_work(struct sprdwl_priv *priv, struct sprdwl_vif *vif);
+void sprdwl_cancel_vif_work(struct sprdwl_priv *priv, struct sprdwl_vif *vif);
 int sprdwl_init_work(struct sprdwl_priv *priv);
 void sprdwl_deinit_work(struct sprdwl_priv *priv);
 

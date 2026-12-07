@@ -42,21 +42,31 @@ static int ipv6_csum(void *data, __wsum csum)
 	struct ethhdr *eth = (struct ethhdr *)(data + msdu_desc->msdu_offset);
 	struct ipv6hdr *ip6h = NULL;
 	struct ipv6_opt_hdr *hp = NULL;
-	unsigned short dataoff = ETH_HLEN;
-	unsigned short nexthdr = 0;
+	unsigned int dataoff = ETH_HLEN;
+	unsigned int nexthdr;
+	unsigned int len = msdu_desc->msdu_len;
+
+	if (len < ETH_HLEN)
+		return -EINVAL;
 
 	wl_debug("%s: eth_type: 0x%x\n", __func__, eth->h_proto);
 
 	if (eth->h_proto == cpu_to_be16(ETH_P_IPV6)) {
+		if (len < ETH_HLEN + sizeof(*ip6h))
+			return -EINVAL;
 		data += msdu_desc->msdu_offset;
 		ip6h = data + dataoff;
 		nexthdr = ip6h->nexthdr;
 		dataoff += sizeof(*ip6h);
 
-		while (mh_ipv6_ext_hdr(nexthdr))  {
+		while (mh_ipv6_ext_hdr(nexthdr)) {
+			if (len - dataoff < sizeof(*hp))
+				return -EINVAL;
 			wl_debug("%s: nexthdr: %d\n", __func__, nexthdr);
 			hp = (struct ipv6_opt_hdr *)(data + dataoff);
 			dataoff += ipv6_optlen(hp);
+			if (dataoff > len)
+				return -EINVAL;
 			nexthdr = hp->nexthdr;
 		}
 
@@ -78,20 +88,20 @@ static int ipv6_csum(void *data, __wsum csum)
 	return ret;
 }
 
-unsigned short get_sdio_data_csum(void *entry, void *data)
+unsigned short get_sdio_data_csum(void *entry, void *data, int len)
 {
 	unsigned short csum = 0;
 	struct sdiohal_puh *puh = (struct sdiohal_puh *)data;
-	struct rx_msdu_desc *msdu_desc =
-			(struct rx_msdu_desc *)(data + sizeof(*puh));
-	unsigned int csum_offset = msdu_total_len(msdu_desc) + sizeof(*puh);
+	struct rx_msdu_desc *msdu_desc;
+	int csum_offset;
 	struct sprdwl_intf *intf = (struct sprdwl_intf *)entry;
 
-	wl_debug("%s: check_sum: %d\n", __func__, puh->check_sum);
-	if ((intf->priv->hw_type == SPRDWL_HW_SDIO) && puh->check_sum) {
-		memcpy(&csum, (void *)(data + csum_offset), sizeof(csum));
-		wl_debug("%s: csum: 0x%x\n", __func__, csum);
-	}
+	if (intf->priv->hw_type != SPRDWL_HW_SDIO || !puh->check_sum)
+		return 0;
+	msdu_desc = data + sizeof(*puh);
+	csum_offset = msdu_total_len(msdu_desc);
+	if (len - csum_offset >= (int)sizeof(csum))
+		memcpy(&csum, (void *)msdu_desc + csum_offset, sizeof(csum));
 
 	return csum;
 }
@@ -193,17 +203,28 @@ static void sprdwl_rx_net_work_queue(struct work_struct *work)
 {
 	struct sprdwl_rx_if *rx_if;
 	struct sprdwl_priv *priv;
-	struct sk_buff *reorder_skb = NULL, *skb = NULL;
+	struct sk_buff *reorder_skb, *skb;
+	bool batch_gro;
 
 	rx_if = container_of(work, struct sprdwl_rx_if, rx_net_work);
 	priv = rx_if->intf->priv;
+	batch_gro = sprdwl_sdio_rx_gro(priv);
 
 	reorder_skb = reorder_get_skb_list(&rx_if->ba_entry);
 	while (reorder_skb) {
-		SPRDWL_GET_FIRST_SKB(skb, reorder_skb);
-		skb = defrag_data_process(&rx_if->defrag_entry, skb);
-		if (skb)
-			sprdwl_rx_skb_process(priv, skb);
+		int budget = NAPI_POLL_WEIGHT;
+
+		/* Let a batch reach NAPI before running the receive softirq. */
+		if (batch_gro)
+			local_bh_disable();
+		do {
+			SPRDWL_GET_FIRST_SKB(skb, reorder_skb);
+			skb = defrag_data_process(&rx_if->defrag_entry, skb);
+			if (skb)
+				sprdwl_rx_skb_process(priv, skb);
+		} while (reorder_skb && --budget);
+		if (batch_gro)
+			local_bh_enable();
 	}
 }
 #endif
@@ -223,10 +244,8 @@ static void sprdwl_rx_work_queue(struct work_struct *work)
 	intf = rx_if->intf;
 	priv = intf->priv;
 
-#ifndef RX_NAPI
 	if (!intf->exit && !sprdwl_peek_msg_buf(&rx_if->rx_list))
 		sprdwl_rx_process(rx_if, NULL);
-#endif
 
 	while ((msg = sprdwl_peek_msg_buf(&rx_if->rx_list))) {
 		if (intf->exit)
@@ -459,110 +478,6 @@ int sprdwl_pkt_log_save(struct sprdwl_intf *intf, void *data)
 	return 0;
 }
 
-#ifdef RX_NAPI
-static int sprdwl_netdev_poll_rx(struct napi_struct *napi, int budget)
-{
-	struct sprdwl_msg_buf *msg;
-	struct sprdwl_priv *priv;
-	struct sprdwl_rx_if *rx_if;
-	struct sprdwl_intf *intf;
-	void *pos = NULL, *data = NULL, *tran_data = NULL;
-	int len = 0, num = 0;
-	int print_len;
-
-	int quota = budget;
-	int done;
-
-	rx_if = container_of(napi, struct sprdwl_rx_if, napi_rx);
-	intf = rx_if->intf;
-	priv = intf->priv;
-
-	if (!intf->exit && !sprdwl_peek_msg_buf(&rx_if->rx_data_list))
-		sprdwl_rx_process(rx_if, NULL);
-
-	while (quota && (msg = sprdwl_peek_msg_buf(&rx_if->rx_data_list))) {
-		if (intf->exit)
-			goto next;
-
-		pos = msg->tran_data;
-		for (num = msg->len; num > 0; num--) {
-			pos = sprdwl_get_rx_data(intf, pos, &data, &tran_data,
-						 &len, intf->hif_offset);
-
-			wl_info("%s: rx type:%d\n",
-				__func__, SPRDWL_HEAD_GET_TYPE(data));
-
-			/* len in mbuf_t just means buffer len in ADMA,
-			 * so need to get data len in sdiohal_puh
-			 */
-			if (((struct sdiohal_puh *)tran_data)->len > 100)
-				print_len = 100;
-			else
-				print_len = ((struct sdiohal_puh *)
-					     tran_data)->len;
-			sprdwl_hex_dump("rx data",
-					(unsigned char *)data, print_len);
-
-			if (sprdwl_sdio_process_credit(intf, data, len))
-				goto free;
-
-			switch (SPRDWL_HEAD_GET_TYPE(data)) {
-			case SPRDWL_TYPE_DATA_SPECIAL:
-				if (msg->len > SPRDWL_MAX_DATA_RXLEN)
-					wl_err("err data trans too long:%d > %d\n",
-					       len, SPRDWL_MAX_CMD_RXLEN);
-				sprdwl_rx_mh_data_process(rx_if, tran_data, len,
-							  msg->buffer_type);
-				tran_data = NULL;
-				data = NULL;
-				break;
-			case SPRDWL_TYPE_DATA_PCIE_ADDR:
-				if (msg->len > SPRDWL_MAX_CMD_RXLEN)
-					wl_err("err rx mh data too long:%d > %d\n",
-					       len, SPRDWL_MAX_DATA_RXLEN);
-				sprdwl_rx_mh_addr_process(rx_if, tran_data, len,
-							  msg->buffer_type);
-				tran_data = NULL;
-				data = NULL;
-				break;
-			default:
-				wl_err("rx unknown type:%d\n",
-				       SPRDWL_HEAD_GET_TYPE(data));
-				break;
-			}
-free:
-			/* Marlin3 should release buffer by ourself */
-			if (tran_data)
-				sprdwl_free_data(tran_data, msg->buffer_type);
-
-			if (!pos) {
-				wl_debug("%s no mbuf\n", __func__);
-				break;
-			}
-		}
-next:
-		/* TODO: Should we free mbuf one by one? */
-		sprdwl_free_rx_data(intf, msg->fifo_id, msg->tran_data,
-				    msg->data, msg->len);
-		sprdwl_dequeue_msg_buf(msg, &rx_if->rx_data_list);
-		quota--;
-	}
-
-	done = budget - quota;
-	if (done <= 1)
-		napi_complete(napi);
-
-	return done;
-}
-
-void sprdwl_rx_napi_init(struct net_device *ndev, struct sprdwl_intf *intf)
-{
-	struct sprdwl_rx_if *rx_if = (struct sprdwl_rx_if *)intf->sprdwl_rx;
-
-	netif_napi_add(ndev, &rx_if->napi_rx, sprdwl_netdev_poll_rx, 16);
-	napi_enable(&rx_if->napi_rx);
-}
-#endif
 
 int sprdwl_rx_init(struct sprdwl_intf *intf)
 {
@@ -583,14 +498,6 @@ int sprdwl_rx_init(struct sprdwl_intf *intf)
 		goto err_rx_list;
 	}
 
-#ifdef RX_NAPI
-	ret = sprdwl_msg_init(SPRDWL_RX_MSG_NUM, &rx_if->rx_data_list);
-	if (ret) {
-		wl_err("%s tx_buf create failed: %d\n",
-		       __func__, ret);
-		goto err_rx_data_list;
-	}
-#endif
 
 	/* init rx_work */
 	rx_if->rx_queue =
@@ -648,10 +555,6 @@ err_rx_net_work:
 #endif
 	destroy_workqueue(rx_if->rx_queue);
 err_rx_work:
-#ifdef RX_NAPI
-	sprdwl_msg_deinit(&rx_if->rx_data_list);
-err_rx_data_list:
-#endif
 	sprdwl_msg_deinit(&rx_if->rx_list);
 err_rx_list:
 	kfree(rx_if);
@@ -672,10 +575,6 @@ int sprdwl_rx_deinit(struct sprdwl_intf *intf)
 #endif
 
 	sprdwl_msg_deinit(&rx_if->rx_list);
-#ifdef RX_NAPI
-	sprdwl_msg_deinit(&rx_if->rx_data_list);
-	napi_disable(&rx_if->napi_rx);
-#endif
 
 	sprdwl_defrag_deinit(&rx_if->defrag_entry);
 	sprdwl_mm_deinit(&rx_if->mm_entry, intf);

@@ -1,4 +1,9 @@
 #include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+#include <linux/page_frag_cache.h>
+#else
+#include <linux/gfp.h>
+#endif
 #include "bus_common.h"
 #include "sdiohal.h"
 
@@ -943,6 +948,7 @@ refill:
 				*alloc_size = frag_ctl->frag.size;
 			} else {
 				put_page(frag_ctl->frag.page);
+				frag_ctl->frag.page = NULL;
 				goto fail;
 			}
 		}
@@ -1012,29 +1018,21 @@ fail:
 }
 
 /* mbuf node no data buf pointer */
-struct sdiohal_list_t *sdiohal_get_rx_mbuf_node(int num)
+int sdiohal_get_rx_mbuf_node(struct sdiohal_list_t *list, int num)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
-	struct sdiohal_list_t *idle_list;
 	struct mbuf_t *mbuf_head, *mbuf_tail;
 	int i;
 
-	if (num == 0) {
-		sdiohal_err("num err:%d\n", num);
-		goto err;
-	}
-
-	if (num > p_data->list_rx_buf.node_num) {
-		sdiohal_err("no rx mbuf node, need num:%d, list node num:%d\n",
-			    num, p_data->list_rx_buf.node_num);
-		goto err;
-	}
-
-	idle_list = kzalloc(sizeof(struct sdiohal_list_t), GFP_KERNEL);
-	if (!idle_list)
-		goto err;
+	if (num <= 0)
+		return -EINVAL;
 
 	spin_lock_bh(&p_data->rx_spinlock);
+	if (num > p_data->list_rx_buf.node_num) {
+		spin_unlock_bh(&p_data->rx_spinlock);
+		return -ENOBUFS;
+	}
+
 	mbuf_head = mbuf_tail = p_data->list_rx_buf.mbuf_head;
 	for (i = 1; i < num; i++)
 		mbuf_tail = mbuf_tail->next;
@@ -1046,30 +1044,26 @@ struct sdiohal_list_t *sdiohal_get_rx_mbuf_node(int num)
 	} else
 		p_data->list_rx_buf.mbuf_head = mbuf_tail->next;
 
-	idle_list->mbuf_head = mbuf_head;
-	idle_list->mbuf_tail = mbuf_tail;
-	idle_list->mbuf_tail->next = NULL;
-	idle_list->node_num = num;
+	mbuf_tail->next = NULL;
 	spin_unlock_bh(&p_data->rx_spinlock);
 
-	return idle_list;
-
-err:
-	return NULL;
+	list->mbuf_head = mbuf_head;
+	list->mbuf_tail = mbuf_tail;
+	list->node_num = num;
+	return 0;
 }
 
 /* for adma,mbuf list had data buf pointer */
-struct sdiohal_list_t *sdiohal_get_rx_mbuf_list(int num)
+int sdiohal_get_rx_mbuf_list(struct sdiohal_list_t *list, int num)
 {
-	struct sdiohal_list_t *idle_list;
 	struct mbuf_t *mbuf_temp;
-	int i;
+	int i, ret;
 
-	idle_list = sdiohal_get_rx_mbuf_node(num);
-	if (!idle_list)
-		goto err;
+	ret = sdiohal_get_rx_mbuf_node(list, num);
+	if (ret)
+		return ret;
 
-	mbuf_temp = idle_list->mbuf_head;
+	mbuf_temp = list->mbuf_head;
 	for (i = 0; i < num; i++) {
 		mbuf_temp->buf = sdiohal_alloc_frag(MAX_MBUF_SIZE,
 #if KERNEL_VERSION(4, 14, 0) <= LINUX_VERSION_CODE
@@ -1079,20 +1073,15 @@ struct sdiohal_list_t *sdiohal_get_rx_mbuf_list(int num)
 #endif
 			0, NULL);
 		if (!mbuf_temp->buf) {
-			sdiohal_rx_list_free(idle_list->mbuf_head,
-					     idle_list->mbuf_tail, num);
-			kfree(idle_list);
-			goto err;
+			sdiohal_rx_list_free(list->mbuf_head, list->mbuf_tail, num);
+			return -ENOMEM;
 		}
 		WARN_ON(((unsigned long int)mbuf_temp->buf) % 64);
 		mbuf_temp = mbuf_temp->next;
 	}
 
-	sdiohal_list_check(idle_list, __func__, SDIOHAL_READ);
-
-	return idle_list;
-err:
-	return NULL;
+	sdiohal_list_check(list, __func__, SDIOHAL_READ);
+	return 0;
 }
 
 /* for normal dma idle buf */
@@ -1120,59 +1109,44 @@ void *sdiohal_get_rx_free_buf(unsigned int *alloc_size)
 	return p;
 }
 
-static int sdiohal_alloc_rx_mbuf_nodes(int num)
+static int sdiohal_rx_buf_init(void)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
-	struct mbuf_t *mbuf_node, *mbuf_temp = NULL;
+	struct sdiohal_list_t *pool = &p_data->list_rx_buf;
+	struct mbuf_t *node;
 	int i;
 
-	for (i = 0; i < num; i++) {
-		mbuf_node = kzalloc(sizeof(struct mbuf_t), GFP_KERNEL);
-		if (i == 0) {
-			p_data->list_rx_buf.mbuf_head = mbuf_node;
-			p_data->list_rx_buf.mbuf_tail = mbuf_node;
-		} else
-			mbuf_temp->next = mbuf_node;
-
-		mbuf_temp = mbuf_node;
-		p_data->list_rx_buf.node_num++;
+	for (i = 0; i < SDIOHAL_RX_NODE_NUM; i++) {
+		node = kzalloc(sizeof(*node), GFP_KERNEL);
+		if (!node)
+			return -ENOMEM;
+		if (pool->mbuf_tail)
+			pool->mbuf_tail->next = node;
+		else
+			pool->mbuf_head = node;
+		pool->mbuf_tail = node;
+		pool->node_num++;
 	}
-	mbuf_temp->next = NULL;
-	p_data->list_rx_buf.mbuf_tail = mbuf_temp;
-
-	return 0;
-}
-
-static void sdiohal_rx_buf_init(void)
-{
-	sdiohal_alloc_rx_mbuf_nodes(SDIOHAL_RX_NODE_NUM);
-}
-
-static int sdiohal_free_rx_mbuf_nodes(int num)
-{
-	struct sdiohal_data_t *p_data = sdiohal_get_data();
-	struct mbuf_t *mbuf_node = NULL, *mbuf_temp = NULL;
-	int i;
-
-	mbuf_temp = p_data->list_rx_buf.mbuf_head;
-	for (i = 0; i < num; i++) {
-		if (mbuf_temp->next)
-			mbuf_node = mbuf_temp->next;
-		mbuf_temp->next = NULL;
-		kfree(mbuf_temp);
-		mbuf_temp = mbuf_node;
-	}
-
-	p_data->list_rx_buf.mbuf_head = NULL;
-	p_data->list_rx_buf.mbuf_tail = NULL;
-	p_data->list_rx_buf.node_num = 0;
 
 	return 0;
 }
 
 static void sdiohal_rx_buf_deinit(void)
 {
-	sdiohal_free_rx_mbuf_nodes(SDIOHAL_RX_NODE_NUM);
+	struct sdiohal_data_t *p_data = sdiohal_get_data();
+	struct sdiohal_list_t *pool = &p_data->list_rx_buf;
+	struct mbuf_t *node;
+
+	while ((node = pool->mbuf_head)) {
+		pool->mbuf_head = node->next;
+		kfree(node);
+	}
+
+	pool->mbuf_tail = NULL;
+	pool->node_num = 0;
+	if (p_data->frag_ctl.frag.page)
+		__page_frag_cache_drain(p_data->frag_ctl.frag.page,
+					p_data->frag_ctl.pagecnt_bias);
 }
 
 int sdiohal_list_push(int channel, struct mbuf_t *head,
@@ -1331,21 +1305,17 @@ static int sdiohal_list_init(void)
 static void sdiohal_list_deinit(void)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
-	unsigned int channel = 0;
-	struct list_head *pos, *next;
+	unsigned int channel;
 
-	for (channel = 0; channel < SDIO_TX_LIST_NUM; channel++) {
-		list_for_each_safe(pos, next, &p_data->list_tx[channel]->head) {
-			list_del_init(pos);
-		}
+	for (channel = 0; channel < SDIO_TX_LIST_NUM; channel++)
 		kfree(p_data->list_tx[channel]);
-	}
-
 	for (channel = 0; channel < SDIO_RX_LIST_NUM; channel++) {
-		list_for_each_safe(pos, next, &p_data->list_rx[channel]->head) {
-			list_del_init(pos);
-		}
-		kfree(p_data->list_rx[channel]);
+		struct sdiohal_list_t *list = p_data->list_rx[channel];
+
+		if (list && list->node_num)
+			sdiohal_rx_list_free(list->mbuf_head, list->mbuf_tail,
+					     list->node_num);
+		kfree(list);
 	}
 }
 
@@ -1409,13 +1379,12 @@ static int sdiohal_dtbs_buf_init(void)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
 
-	p_data->dtbs_buf = sdiohal_alloc_frag(MAX_MBUF_SIZE,
-#if KERNEL_VERSION(4, 14, 0) <= LINUX_VERSION_CODE
-					      GFP_ATOMIC,
-#else
-					      GFP_ATOMIC | __GFP_COLD,
-#endif
-					      0, NULL);
+	/*
+	 * Not taken from the shared rx fragment page: a fragment cannot be
+	 * freed on its own, and freeing it as a page block releases pages
+	 * that belong to other users.
+	 */
+	p_data->dtbs_buf = kzalloc(MAX_MBUF_SIZE, GFP_KERNEL);
 	if (!p_data->dtbs_buf)
 		return -ENOMEM;
 
@@ -1424,28 +1393,17 @@ static int sdiohal_dtbs_buf_init(void)
 	return 0;
 }
 
-static int sdiohal_dtbs_buf_deinit(void)
+static void sdiohal_dtbs_buf_deinit(void)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
-	int order;
 
-	if (!p_data->dtbs_buf)
-		return -ENOMEM;
-
-#if (BITS_PER_LONG > 32) || (PAGE_SIZE >= 65536)
-	order = SDIOHAL_FRAG_PAGE_MAX_ORDER;
-#else
-	order = SDIOHAL_FRAG_PAGE_MAX_ORDER_32_BIT;
-#endif
-	free_pages((unsigned long)p_data->dtbs_buf, order);
+	kfree(p_data->dtbs_buf);
 	p_data->dtbs_buf = NULL;
-
-	return 0;
 }
 
 int sdiohal_misc_init(void)
 {
-	int ret = 0;
+	int ret;
 
 	sdiohal_completion_init();
 	sdiohal_wakelock_init();
@@ -1453,14 +1411,25 @@ int sdiohal_misc_init(void)
 	sdiohal_spinlock_init();
 	sdiohal_sleep_flag_init();
 	sdiohal_mutex_init();
-	sdiohal_rx_buf_init();
-	sdiohal_dtbs_buf_init();
+	ret = sdiohal_rx_buf_init();
+	if (ret)
+		goto err;
+	ret = sdiohal_dtbs_buf_init();
+	if (ret)
+		goto err;
 	ret = sdiohal_list_init();
-	if (ret < 0)
-		sdiohal_err("alloc list err\n");
-	sdiohal_tx_sendbuf_init();
+	if (ret)
+		goto err;
+	ret = sdiohal_tx_sendbuf_init();
+	if (ret)
+		goto err;
 	ret = sdiohal_eof_buf_init();
+	if (ret)
+		goto err;
 
+	return 0;
+err:
+	sdiohal_misc_deinit();
 	return ret;
 }
 

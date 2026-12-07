@@ -321,11 +321,8 @@ static const struct wiphy_wowlan_support sprdwl_wowlan_support = {
 /* Interface related stuff*/
 inline void sprdwl_put_vif(struct sprdwl_vif *vif)
 {
-	if (vif) {
-		spin_lock_bh(&vif->priv->list_lock);
-		vif->ref--;
-		spin_unlock_bh(&vif->priv->list_lock);
-	}
+	if (vif && refcount_dec_and_test(&vif->ref))
+		complete(&vif->refs_drained);
 }
 
 inline struct sprdwl_vif *ctx_id_to_vif(struct sprdwl_priv *priv, u8 vif_ctx_id)
@@ -335,7 +332,7 @@ inline struct sprdwl_vif *ctx_id_to_vif(struct sprdwl_priv *priv, u8 vif_ctx_id)
 	spin_lock_bh(&priv->list_lock);
 	list_for_each_entry(vif, &priv->vif_list, vif_node) {
 		if (vif->ctx_id == vif_ctx_id) {
-			vif->ref++;
+			refcount_inc(&vif->ref);
 			found = vif;
 			break;
 		}
@@ -352,7 +349,7 @@ inline struct sprdwl_vif *mode_to_vif(struct sprdwl_priv *priv, u8 vif_mode)
 	spin_lock_bh(&priv->list_lock);
 	list_for_each_entry(vif, &priv->vif_list, vif_node) {
 		if (vif->mode == vif_mode) {
-			vif->ref++;
+			refcount_inc(&vif->ref);
 			found = vif;
 			break;
 		}
@@ -522,11 +519,15 @@ static inline int sprdwl_is_valid_iftype(struct wiphy *wiphy,
 
 static int sprdwl_check_p2p_coex(struct sprdwl_priv *priv)
 {
-	if (mode_to_vif(priv, SPRDWL_MODE_P2P_CLIENT) ||
-		mode_to_vif(priv, SPRDWL_MODE_P2P_GO))
-		return -1;
+	struct sprdwl_vif *vif;
 
-	return 0;
+	vif = mode_to_vif(priv, SPRDWL_MODE_P2P_CLIENT);
+	if (!vif)
+		vif = mode_to_vif(priv, SPRDWL_MODE_P2P_GO);
+	if (!vif)
+		return 0;
+	sprdwl_put_vif(vif);
+	return -1;
 }
 
 #ifndef CONFIG_P2P_INTF
@@ -572,26 +573,22 @@ static int sprdwl_cfg80211_del_iface(struct wiphy *wiphy,
 				     struct wireless_dev *wdev)
 {
 	struct sprdwl_priv *priv = wiphy_priv(wiphy);
-	struct sprdwl_vif *vif = NULL, *tmp_vif = NULL;
+	struct sprdwl_vif *vif;
 
 	if (sprdwl_intf_is_exit(priv)) {
 		wiphy_err(wiphy, "%s driver removing!\n", __func__);
 		return 0;
 	}
 	spin_lock_bh(&priv->list_lock);
-	list_for_each_entry_safe(vif, tmp_vif, &priv->vif_list, vif_node) {
-		if (&vif->wdev == wdev)
-			break;
+	list_for_each_entry(vif, &priv->vif_list, vif_node) {
+		if (&vif->wdev == wdev) {
+			list_del(&vif->vif_node);
+			spin_unlock_bh(&priv->list_lock);
+			sprdwl_del_iface(vif);
+			return 0;
+		}
 	}
 	spin_unlock_bh(&priv->list_lock);
-
-	if (vif != NULL) {
-		sprdwl_del_iface(priv, vif);
-
-		spin_lock_bh(&priv->list_lock);
-		list_del(&vif->vif_node);
-		spin_unlock_bh(&priv->list_lock);
-	}
 
 	return 0;
 }
@@ -859,6 +856,42 @@ static int sprdwl_cfg80211_set_rekey(struct wiphy *wiphy,
 }
 
 /* SoftAP related stuff */
+
+/*
+ * The firmware takes the AP operating channel from the DS Parameter Set
+ * element of the beacon passed in WIFI_CMD_START_AP; there is no separate
+ * channel command on this path. hostapd and wpa_supplicant only emit that
+ * element on 2.4 GHz, so on 5 GHz the firmware never started beaconing.
+ * Insert it (after SSID/Supported Rates, where 802.11 orders it) when the
+ * head lacks it. @head must have room for 3 more bytes.
+ */
+static int sprdwl_beacon_add_ds_params(u8 *head, int head_len, u8 chan)
+{
+	struct ieee80211_mgmt *mgmt = (struct ieee80211_mgmt *)head;
+	u8 *end = head + head_len;
+	u8 *pos = mgmt->u.beacon.variable;
+	u8 *insert;
+
+	if (head_len < offsetof(struct ieee80211_mgmt, u.beacon.variable))
+		return head_len;
+
+	insert = pos;
+	while (end - pos >= 2 && pos[1] <= end - pos - 2) {
+		if (pos[0] == WLAN_EID_DS_PARAMS)
+			return head_len;
+		if (pos[0] == WLAN_EID_SSID || pos[0] == WLAN_EID_SUPP_RATES)
+			insert = pos + 2 + pos[1];
+		pos += 2 + pos[1];
+	}
+
+	memmove(insert + 3, insert, end - insert);
+	insert[0] = WLAN_EID_DS_PARAMS;
+	insert[1] = 1;
+	insert[2] = chan;
+
+	return head_len + 3;
+}
+
 int sprdwl_change_beacon(struct sprdwl_vif *vif,
 		struct cfg80211_beacon_data *beacon)
 {
@@ -971,6 +1004,11 @@ static int sprdwl_cfg80211_start_ap(struct wiphy *wiphy,
 		head_len = beacon->head_len;
 		tail_len = beacon->tail_len;
 	}
+
+	if (settings->chandef.chan)
+		head_len = sprdwl_beacon_add_ds_params(head, head_len,
+			is_valid_channel(wiphy, chn) ? chn :
+			settings->chandef.chan->hw_value);
 
 	sprdwl_change_beacon(vif, beacon);
 
@@ -1213,10 +1251,10 @@ static int sprdwl_cfg80211_get_station(struct wiphy *wiphy,
 	struct sprdwl_rate_info *rate;
 	int ret;
 
-	sinfo->filled |= BIT(NL80211_STA_INFO_TX_BYTES) |
-			 BIT(NL80211_STA_INFO_TX_PACKETS) |
-			 BIT(NL80211_STA_INFO_RX_BYTES) |
-			 BIT(NL80211_STA_INFO_RX_PACKETS);
+	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
+			 BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
+			 BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
+			 BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
 	sinfo->tx_bytes = wdev->netdev->stats.tx_bytes;
 	sinfo->tx_packets = wdev->netdev->stats.tx_packets;
 	sinfo->rx_bytes = wdev->netdev->stats.rx_bytes;
@@ -1286,10 +1324,10 @@ static int sprdwl_cfg80211_get_station(struct wiphy *wiphy,
 	struct sprdwl_rate_info *rate;
 	int ret;
 
-	sinfo->filled |= BIT(NL80211_STA_INFO_TX_BYTES) |
-			 BIT(NL80211_STA_INFO_TX_PACKETS) |
-			 BIT(NL80211_STA_INFO_RX_BYTES) |
-			 BIT(NL80211_STA_INFO_RX_PACKETS);
+	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
+			 BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
+			 BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
+			 BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
 	sinfo->tx_bytes = ndev->stats.tx_bytes;
 	sinfo->tx_packets = ndev->stats.tx_packets;
 	sinfo->rx_bytes = ndev->stats.rx_bytes;
@@ -1617,10 +1655,9 @@ void sprdwl_scan_timeout(unsigned long data)
 		.aborted = true,
 	};
 #endif
-	wl_ndev_log(L_DBG, priv->scan_vif->ndev, "%s\n", __func__);
-
 	spin_lock_bh(&priv->scan_lock);
 	if (priv->scan_request) {
+		wl_ndev_log(L_DBG, priv->scan_vif->ndev, "%s\n", __func__);
 #ifdef ACS_SUPPORT
 		clean_survey_info_list(priv->scan_vif);
 #endif /* ACS_SUPPORT */
@@ -2527,6 +2564,7 @@ void sprdwl_report_connection(struct sprdwl_vif *vif,
 	struct ieee80211_channel *channel;
 	struct ieee80211_mgmt *mgmt;
 	struct cfg80211_bss *bss = NULL;
+	enum sm_state state = vif->sm_state;
 #ifdef WMMAC_WFA_CERTIFICATION
 	struct wmm_params_element *wmm_params;
 	int i;
@@ -2540,8 +2578,7 @@ void sprdwl_report_connection(struct sprdwl_vif *vif,
 	struct sprdwl_intf *intf = (struct sprdwl_intf *)vif->priv->hw_priv;
 #endif
 
-	if (vif->sm_state != SPRDWL_CONNECTING &&
-	    vif->sm_state != SPRDWL_CONNECTED) {
+	if (state != SPRDWL_CONNECTING && state != SPRDWL_CONNECTED) {
 		wl_ndev_log(L_ERR, vif->ndev, "%s Unexpected event!\n", __func__);
 		return;
 	}
@@ -2574,15 +2611,14 @@ void sprdwl_report_connection(struct sprdwl_vif *vif,
 		goto err;
 
 	if (conn_info->bea_ie_len) {
-		wl_debug("%s channel num:%d\n", __func__, conn_info->channel);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 7, 0)
 		freq = ieee80211_channel_to_frequency(conn_info->channel,
-									conn_info->channel <= CH_MAX_2G_CHANNEL ?
-									NL80211_BAND_2GHZ : NL80211_BAND_5GHZ);
+			conn_info->channel <= CH_MAX_2G_CHANNEL ?
+			NL80211_BAND_2GHZ : NL80211_BAND_5GHZ);
 #else
 		freq = ieee80211_channel_to_frequency(conn_info->channel,
-									conn_info->channel <= CH_MAX_2G_CHANNEL ?
-									IEEE80211_BAND_2GHZ : IEEE80211_BAND_5GHZ);
+			conn_info->channel <= CH_MAX_2G_CHANNEL ?
+			IEEE80211_BAND_2GHZ : IEEE80211_BAND_5GHZ);
 #endif
 		channel = ieee80211_get_channel(wiphy, freq);
 		if (!channel) {
@@ -2599,9 +2635,7 @@ void sprdwl_report_connection(struct sprdwl_vif *vif,
 			goto err;
 		}
 		if (!ether_addr_equal(conn_info->bssid, mgmt->bssid))
-			wl_ndev_log(L_ERR, vif->ndev,
-				    "%s Invalid Beacon!,vif->bssid = %pM, con->bssid = %pM, mgmt->bssid = %pM\n",
-				    __func__, vif->bssid, conn_info->bssid, mgmt->bssid);
+			goto report;
 		ie = mgmt->u.probe_resp.variable;
 		ielen = conn_info->bea_ie_len - offsetof(struct ieee80211_mgmt,
 						 u.probe_resp.variable);
@@ -2629,14 +2663,40 @@ void sprdwl_report_connection(struct sprdwl_vif *vif,
 		wl_ndev_log(L_ERR, vif->ndev, "%s No Beason IE!\n", __func__);
 	}
 
-	if (vif->sm_state == SPRDWL_CONNECTING &&
-	    conn_info->status == SPRDWL_CONNECT_SUCCESS)
+report:
+	/* Hold the BSS across cfg80211's asynchronous event delivery. */
+	if (!bss &&
+	    (conn_info->status == SPRDWL_ROAM_SUCCESS ||
+	     (state == SPRDWL_CONNECTING &&
+	      conn_info->status == SPRDWL_CONNECT_SUCCESS))) {
+		bss = cfg80211_get_bss(wiphy, NULL, conn_info->bssid, vif->ssid,
+				       vif->ssid_len, IEEE80211_BSS_TYPE_ESS,
+				       IEEE80211_PRIVACY_ANY);
+		if (!bss) {
+			wl_ndev_log(L_ERR, vif->ndev, "No BSS for %pM\n",
+				     conn_info->bssid);
+			goto err;
+		}
+	}
+
+	if (state == SPRDWL_CONNECTING &&
+	    (conn_info->status == SPRDWL_CONNECT_SUCCESS ||
+	     conn_info->status == SPRDWL_ROAM_SUCCESS)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+		cfg80211_connect_bss(vif->ndev, conn_info->bssid, bss,
+				     conn_info->req_ie, conn_info->req_ie_len,
+				     conn_info->resp_ie, conn_info->resp_ie_len,
+				     WLAN_STATUS_SUCCESS, GFP_KERNEL,
+				     NL80211_TIMEOUT_UNSPECIFIED);
+		bss = NULL;
+#else
 		cfg80211_connect_result(vif->ndev,
 					conn_info->bssid, conn_info->req_ie, conn_info->req_ie_len,
 					conn_info->resp_ie, conn_info->resp_ie_len,
 					WLAN_STATUS_SUCCESS, GFP_KERNEL);
-	else if (vif->sm_state == SPRDWL_CONNECTED &&
-		 conn_info->status == SPRDWL_ROAM_SUCCESS){
+#endif
+	} else if (state == SPRDWL_CONNECTED &&
+		   conn_info->status == SPRDWL_ROAM_SUCCESS) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
 		struct cfg80211_roam_info roam_info = {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
@@ -2654,9 +2714,10 @@ void sprdwl_report_connection(struct sprdwl_vif *vif,
 		cfg80211_roamed_bss(vif->ndev, bss, conn_info->req_ie, conn_info->req_ie_len,
 				    conn_info->resp_ie, conn_info->resp_ie_len, GFP_KERNEL);
 #endif
+		bss = NULL;
 	}
 #ifdef IBSS_SUPPORT
-	else if (vif->sm_state == SPRDWL_CONNECTED &&
+	else if (state == SPRDWL_CONNECTED &&
 		 (conn_info->status == SPRDWL_IBSS_JOIN ||
 		 conn_info->status == SPRDWL_IBSS_START)) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 7, 0)
@@ -2682,6 +2743,9 @@ void sprdwl_report_connection(struct sprdwl_vif *vif,
 			   __func__, vif->sm_state, conn_info->status);
 		goto err;
 	}
+
+	if (bss)
+		cfg80211_put_bss(wiphy, bss);
 
 	if (!netif_carrier_ok(vif->ndev)) {
 		netif_carrier_on(vif->ndev);
@@ -2709,26 +2773,32 @@ void sprdwl_report_connection(struct sprdwl_vif *vif,
 	vif->sm_state = SPRDWL_CONNECTED;
 	memcpy(vif->bssid, conn_info->bssid, sizeof(vif->bssid));
 	wl_ndev_log(L_DBG, vif->ndev, "%s %s to %s (%pM)\n", __func__,
-		    conn_info->status == SPRDWL_CONNECT_SUCCESS ?
+		    state == SPRDWL_CONNECTING ?
 			"connect" : "roam", vif->ssid, vif->bssid);
 	if (vif->wdev.iftype == NL80211_IFTYPE_STATION ||
 	    vif->wdev.iftype == NL80211_IFTYPE_P2P_CLIENT)
 		sprdwl_queue_ipv4_notify(vif);
 	return;
 err:
+	if (bss)
+		cfg80211_put_bss(wiphy, bss);
+	wl_ndev_log(L_ERR, vif->ndev, "%s %s failed status code:%d!\n",
+		    __func__, vif->ssid, status_code);
+	if (state != SPRDWL_CONNECTING)
+		return;
 #ifdef STA_SOFTAP_SCC_MODE
 	intf->sta_home_channel = 0;
 #endif
 	if (status_code == WLAN_STATUS_SUCCESS)
 		status_code = WLAN_STATUS_UNSPECIFIED_FAILURE;
-	if (vif->sm_state == SPRDWL_CONNECTING)
-		cfg80211_connect_result(vif->ndev, vif->bssid, NULL, 0, NULL, 0,
-					status_code, GFP_KERNEL);
-
-	wl_ndev_log(L_ERR, vif->ndev, "%s %s failed status code:%d!\n",
-				__func__, vif->ssid, status_code);
+	cfg80211_connect_result(vif->ndev, vif->bssid, NULL, 0, NULL, 0,
+				status_code, GFP_KERNEL);
+	vif->sm_state = SPRDWL_DISCONNECTED;
 	memset(vif->bssid, 0, sizeof(vif->bssid));
 	memset(vif->ssid, 0, sizeof(vif->ssid));
+	vif->ssid_len = 0;
+	netif_carrier_off(vif->ndev);
+	netif_stop_queue(vif->ndev);
 }
 
 void sprdwl_report_disconnection(struct sprdwl_vif *vif, u16 reason_code)
@@ -2845,7 +2915,7 @@ void sprdwl_cfg80211_dump_frame_prot_info(int send, int freq,
 	char print_buf[256];
 	char *p = print_buf;
 
-	if (!buf || len < MAC_LEN)
+	if (READ_ONCE(sprdwl_debug_level) < L_DBG || !buf || len < MAC_LEN)
 		return;
 	type = ((*buf) & IEEE80211_FCTL_FTYPE) >> 2;
 	subtype = ((*buf) & IEEE80211_FCTL_STYPE) >> 4;
