@@ -50,6 +50,19 @@ def lock(version='20261015.100.1', channel='stable'):
 
 
 class Inputs(unittest.TestCase):
+    def test_stable_update_detection_ignores_markdown_changes(self):
+        released = lock()
+        released['inputs'] = {'flash/README.md': 'original', 'flash/flash.py': 'original'}
+        state = repository.next_state({}, released, [])
+
+        current = copy.deepcopy(released)
+        current['project_commit'] = 'b' * 40
+        current['inputs']['flash/README.md'] = 'edited'
+        self.assertFalse(inputs.changed(current, state))
+
+        current['inputs']['flash/flash.py'] = 'edited'
+        self.assertTrue(inputs.changed(current, state))
+
     def test_follow_debian_stable_waits_for_supported_armbian_release(self):
         commit = 'b' * 40
         image = {'distro': 'forky', 'board_support': 'conf', 'armbian_version': '27.8.3',

@@ -2,10 +2,10 @@ name: W132D build and release
 
 on:
   pull_request:
-    paths-ignore: ['examples/**']
+    paths-ignore: ['examples/**', '**.md']
   push:
     branches: [main]
-    paths-ignore: ['examples/**']
+    paths-ignore: ['examples/**', '**.md']
   schedule:
     - cron: '17 */6 * * *'
     - cron: '43 2 * * *'

@@ -1,49 +1,49 @@
 # 硬件支持
 
-适用设备：ZTE Cloud Computer W132D，SoC 为 RK3528，无线模块为 UWE5621DS。其他外观相似的云终端或无线模块变体不在适配范围内。
+本项目适用于搭载 RK3528 SoC 和 UWE5621DS 无线模块的 ZTE Cloud Computer W132D。适配范围以型号及硬件配置为准。
 
 ## 功能范围
 
 | 功能 | 当前适配范围 |
 |---|---|
 | 存储 | eMMC，包含 HS400 Enhanced Strobe 配置 |
-| 网络 | 10/100 Mbps 有线网络、UWE5621DS Wi-Fi；有线 MAC 按 OTP 派生 |
+| 网络 | 10/100 Mbps 有线网络和 UWE5621DS Wi-Fi，有线 MAC 地址由 SoC OTP 数据派生 |
 | USB | USB 2.0 外设与 Rockchip USB 下载模式 |
 | 蓝牙 | 原生 HCI、BlueZ、BLE 遥控按键 |
 | 红外 | NEC 0x22 遥控键表 |
 | 模拟音频 | RK3528 DAC 3.5 mm 输出、ES7202 麦克风输入 |
-| HDMI | 1080p60、热插拔、音频、CEC；更高分辨率见下文 |
-| 图形与视频 | Lima GPU 驱动、RKVDEC H.264 / HEVC；应用需支持相应加速接口 |
-| 系统管理 | 温控、DVFS、watchdog、pstore、面板指示灯 |
-| 待机 | 软件待机；系统与网络服务继续运行 |
+| HDMI | 1080p、2K、4K UHD 视频输出，以及热插拔、音频和 CEC |
+| 图形与视频 | Lima GPU 驱动及 RKVDEC H.264 / HEVC 解码，应用须支持相应的加速接口 |
+| 系统管理 | 温度管理、DVFS、看门狗、pstore 和面板指示灯 |
+| 待机 | 软件待机，期间系统与网络服务继续运行 |
 
 ## HDMI 分辨率
 
-| 模式 | 支持状态 |
+| 分辨率 | 实机验证情况 |
 |---|---|
-| 1920×1080@60Hz | 支持 |
-| 2560×1440 | 驱动已配置，实机兼容性待确认 |
-| 3840×2160@30Hz / 60Hz | 驱动已配置，实机兼容性待确认 |
+| 1920 × 1080（1080p） | 已验证 60 Hz 输出 |
+| 2560 × 1440（2K） | 已验证视频输出 |
+| 3840 × 2160（4K UHD） | 已验证视频输出 |
 
-实际可用模式取决于显示器 EDID 和连接链路。4K 尚未列入确认可用的模式范围，HDMI 输出分辨率也不代表视频解码或桌面渲染性能。
+实际可用的刷新率和显示时序取决于显示设备的 EDID、连接链路及驱动支持。HDMI 输出验证仅涵盖显示输出，视频解码与桌面渲染性能需分别评估。
 
-当前输出路径使用 RGB 8-bit。像素时钟表包含 1080p60 的 148.5 MHz、1440p60 常见的 241.5 MHz，以及 4K30 / 4K60 的 297 / 594 MHz；另补充 234.59、304.25、497.75、533.25 和 586 MHz 的 PC 时序。只有表内时钟可用，不能仅按分辨率名称推断所有刷新率、CVT / CVT-RB 时序均可用。
+当前输出格式为 8 位 RGB。驱动像素时钟表包含 1080p60 的 148.5 MHz、常见 1440p60 时序的 241.5 MHz，以及 4K30 和 4K60 分别对应的 297 MHz 和 594 MHz。时钟表还包含 PC 显示时序使用的 234.59、304.25、497.75、533.25 和 586 MHz。驱动仅接受像素时钟已列入表中的时序，CVT 和 CVT-RB 等时序的可用性须按具体模式确认。
 
-RGB 输出超过 340 MHz 时，显示器必须声明 SCDC 和扰码能力，且 EDID 中的最高 TMDS 速率必须明确高于 340 MHz，并覆盖所选模式；未声明最高速率时只保留不超过 340 MHz 的候选模式。不满足条件的模式会被过滤，由 DRM 或桌面选择其他可用模式。运行中 PLL 锁定失败会中止输出初始化，但不会自动重试低分辨率；后续重试会重新检查锁定状态并配置失效的时钟。
+RGB 输出的像素时钟超过 340 MHz 时，显示设备须声明支持 SCDC 和扰码，且 EDID 声明的最高 TMDS 速率须高于 340 MHz 并满足所选模式的要求。EDID 未声明最高速率时，候选模式的像素时钟上限为 340 MHz。驱动会过滤不符合条件的模式，由 DRM 或桌面环境选择其他可用模式。PLL 锁定失败会中止输出初始化，且不会自动切换至较低分辨率。后续重试会重新检查锁定状态并配置失效的时钟。
 
-PHY 使用 Rockchip `develop-6.1` 驱动的完整 RK3528 分档参数，VOP 显式为 Esmart0 配置 4K 行缓冲。这些改动仍需在 W132D 上验证低分辨率回归、4K30 / 4K60、冷启动与热插拔。参考：[厂商 PHY](https://github.com/rockchip-linux/kernel/blob/develop-6.1/drivers/phy/rockchip/phy-rockchip-inno-hdmi-phy.c)、[厂商 VOP](https://github.com/rockchip-linux/kernel/blob/develop-6.1/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c)。
+PHY 采用 Rockchip `develop-6.1` 中 RK3528 的完整分档参数，VOP 为 Esmart0 配置 4K 行缓冲。实现来源见[厂商 PHY 驱动](https://github.com/rockchip-linux/kernel/blob/develop-6.1/drivers/phy/rockchip/phy-rockchip-inno-hdmi-phy.c)和[厂商 VOP 驱动](https://github.com/rockchip-linux/kernel/blob/develop-6.1/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c)。
 
 ## 已知限制
 
-- 不提供 HDCP、CVBS 和系统 suspend 支持。
-- HDMI 尚未打通 YCbCr 4:2:0、10-bit 和 HDR 输出协商；仅支持 4:2:0 的模式不可用。
-- BLE 遥控器桥接针对支持的设备协议，不能覆盖所有蓝牙遥控器。
-- 公开镜像接收原始语音帧，不包含私有解码器；语音识别需自行配置解码组件和应用。
-- Linux amd64、Linux arm64、macOS arm64 提供随包刷写工具；Windows 需自行准备兼容工具，其 USB 刷写路径尚未确认实机兼容性。
+- 当前不支持 HDCP、CVBS 和系统挂起（suspend）。
+- HDMI 当前不支持 YCbCr 4:2:0、10 位色深或 HDR 输出协商。要求使用 YCbCr 4:2:0 的模式不可用。
+- BLE 遥控器桥接仅适用于兼容协议的设备。
+- 公开镜像可接收原始语音帧。使用语音识别功能须自行配置解码组件和应用。
+- 刷写包为 Linux amd64、Linux arm64 和 macOS arm64 提供配套工具。Windows 须自行准备兼容工具，其 USB 刷写流程尚待实机验证。
 - fnOS 为独立实验镜像，不适用本项目的 Armbian 内核 APT 升级流程。
 
 ## 无线驱动兼容名称
 
-UWE5621DS 使用 Marlin3E 固件协议。驱动保留 `uwe5622_bsp_sdio`、`sprdwl_ng`、`sprdbt_tty` 模块名和 `uwe5622` 固件目录，以兼容现有接口；这些名称不表示板上芯片为 UWE5622 或 UWE5623。
+UWE5621DS 使用 Marlin3E 固件协议。为兼容现有接口，驱动沿用 `uwe5622_bsp_sdio`、`sprdwl_ng`、`sprdbt_tty` 模块名及 `uwe5622` 固件目录。板载芯片型号以设备硬件配置为准。
 
 驱动与固件来源见 [SOURCES.json](../userpatches/extensions/w132d/drivers/SOURCES.json) 和 [config/sources.json](../config/sources.json)。

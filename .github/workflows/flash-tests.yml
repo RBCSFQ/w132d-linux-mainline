@@ -1,7 +1,11 @@
 name: Flash launcher checks
 on:
   pull_request:
-    paths: ['flash/**', 'tests/test_flash.py', '.github/workflows/flash-tests.yml']
+    paths:
+      - 'flash/**'
+      - 'tests/test_flash.py'
+      - '.github/workflows/flash-tests.yml'
+      - '!**.md'
   workflow_dispatch:
 permissions:
   contents: read

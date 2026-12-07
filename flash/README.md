@@ -1,33 +1,33 @@
 # W132D USB 刷写包
 
-适用于 RK3528 / UWE5621DS 的 ZTE W132D。刷写会替换系统和分区表，请先备份数据并保存原厂恢复材料。
+本刷写包适用于搭载 RK3528 和 UWE5621DS 的 ZTE W132D。刷写会替换系统和分区表。请提前备份数据，并保存原厂系统的恢复文件。
 
 ## 准备
 
-主机需要 Python 3.9+。Linux amd64、Linux arm64、macOS arm64 使用包内 rkdeveloptool。先核对同一 Release 的 `SHA256SUMS` 中 `w132d-flash.zip` 摘要，再完整解压。
+主机须安装 Python 3.9 或更高版本。刷写包包含适用于 Linux amd64、Linux arm64 和 macOS arm64 的 `rkdeveloptool`。请根据同一 Release 的 `SHA256SUMS` 核验 `w132d-flash.zip` 的摘要，再完整解压刷写包。
 
 | 文件 | 用途 |
 |---|---|
 | `flash-manifest.json` | 版本、布局、保留区间、组件大小和摘要 |
 | `image-head.bin`、`image-system.bin` | 按设备保留区间拆分的镜像 |
-| `loader.bin` | 发布配套 USB loader |
-| `flash.sh`、`flash.ps1`、`flash.py` | 刷写入口 |
+| `loader.bin` | 随包提供的 USB loader |
+| `flash.sh`、`flash.ps1`、`flash.py` | 刷写脚本 |
 | `tools/<platform>/` | 平台工具、来源记录、许可证和源码 |
 
-在解压目录执行：
+在解压目录执行以下命令检查刷写文件。
 
 ```sh
 chmod +x flash.sh tools/*/rkdeveloptool
 ./flash.sh --dry-run
 ```
 
-`FLASH_DRY_RUN_OK` 表示文件检查通过，不访问 USB。
+输出 `FLASH_DRY_RUN_OK` 表示离线文件检查通过。
 
 ## 刷写
 
-1. 设备断电，按住 HDMI 旁 Reset 针孔按键。
-2. 保持按住，接通电源并用 USB 数据线直连电脑，约五秒后松开。只连接一台 Rockchip 设备。
-3. 执行对应平台命令，按提示输入 `yes`。
+1. 断开设备电源，按住机身上的 Reset 针孔按键。
+2. 保持按住该按键，接通电源并用 USB 数据线将设备直接连接至计算机，约五秒后松开。刷写期间，计算机仅连接一台 Rockchip 设备。
+3. 按主机平台执行下方的刷写命令。阅读提示并确认后，输入 `yes`。
 
 ```sh
 # Linux
@@ -36,11 +36,11 @@ sudo ./flash.sh
 ./flash.sh
 ```
 
-脚本先显示文件检查状态，再确认连接的是 RK3528，处理 Loader / MaskROM，加载配套 loader 并等待存储就绪。确认容量后按清单写入并完整回读，保留 vendor storage / RKSS 区间。写入直接显示 rkdeveloptool 的原生百分比；回读校验显示进度条，仅在对应数据比较通过后推进。出现 `FLASH_OK` 后设备自动重启；首次启动保持供电，等待分区扩容和账户初始化。
+脚本先显示文件检查结果，再确认设备使用 RK3528，识别 Loader 或 MaskROM 模式，加载随包提供的 loader 并等待存储就绪。核对容量后，脚本按清单写入数据并完整回读校验，保留 vendor storage / RKSS 区间。写入阶段显示 `rkdeveloptool` 的进度百分比，回读进度按已通过校验的数据量更新。出现 `FLASH_OK` 后设备会自动重启。首次启动期间，请保持供电并完成分区扩容和账户初始化。
 
-加载 loader 后设备仍可能显示为 `Maskrom`；脚本以实际存储通信和容量检查判断是否就绪。
+加载 loader 后，设备在 USB 列表中仍可能显示为 `Maskrom`。脚本通过实际访问存储并核对容量判断设备是否就绪。
 
-命令超时、写入失败或回读失败时停止操作，不自动重启。超时或中断时可能已写入部分数据；检查连接和供电后重新进入下载模式，使用同一完整包重试。请使用配套脚本处理分段镜像。
+命令超时、写入失败或回读失败时，脚本会停止且设备不会自动重启。超时或中断后，设备可能已写入部分数据。请检查连接和供电，再重新进入下载模式，使用原完整刷写包重试。分段镜像须通过配套脚本刷写。
 
 ## 只读回读
 
@@ -48,17 +48,17 @@ sudo ./flash.sh
 sudo ./flash.sh --verify-only
 ```
 
-仅比较已写入数据，不写入或重启。需要本包 loader 已在设备上运行；该选项不会切换模式或加载 loader。
+该选项仅执行已写入数据的回读校验，须在随包提供的 loader 已于设备上运行时使用。
 
 ## Windows
 
-需自行准备 Python 3.9+、Rockchip USB 驱动及兼容的命令行 `rkdeveloptool.exe`。该路径尚未确认实机兼容性。
+Windows 主机须安装 Python 3.9 或更高版本、Rockchip USB 驱动，并自行准备兼容的命令行程序 `rkdeveloptool.exe`。Windows 刷写流程尚待实机验证。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File flash.ps1 --dry-run --tool C:\Tools\rkdeveloptool.exe
 powershell -ExecutionPolicy Bypass -File flash.ps1 --tool C:\Tools\rkdeveloptool.exe
 ```
 
-图形版 RKDevTool 无法作为 `--tool` 使用。
+`--tool` 参数须指定命令行程序 `rkdeveloptool.exe`。
 
-完整安装与故障说明见[项目文档](https://github.com/zte-cloud-computer/w132d-armbian#文档)，与版本对应的文档包含在 Release 源码归档中。
+完整的安装及故障排查说明见[项目文档](https://github.com/zte-cloud-computer/w132d-armbian#文档)。各版本的源码归档包含对应的文档。

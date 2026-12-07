@@ -1,20 +1,20 @@
 # ZTE W132D Linux
 
-面向 ZTE Cloud Computer W132D 的 Debian trixie minimal 系统，基于 Linux 稳定内核和 Armbian 构建框架，提供板级驱动、USB 刷写包及签名 APT 更新源。
+本项目为 ZTE Cloud Computer W132D 提供 Debian trixie 最小化系统。系统采用 Linux 稳定版内核和 Armbian 构建框架，并提供板级驱动、USB 刷写包及签名 APT 软件源。
 
-适用硬件为 **RK3528 + UWE5621DS** 的 W132D。硬件功能与限制见[硬件支持](docs/hardware.md)。
+本项目适用于搭载 **RK3528 和 UWE5621DS** 的 W132D。功能范围与已知限制见[硬件支持](docs/hardware.md)。
 
 ## 下载与安装
 
-从 [Releases 的 Latest](https://github.com/zte-cloud-computer/w132d-armbian/releases/latest) 下载 `w132d-flash.zip` 和 `SHA256SUMS`。核对摘要、解压后，按[安装指南](docs/install.md)进入 USB 下载模式并刷写。
+从 [Latest Release](https://github.com/zte-cloud-computer/w132d-armbian/releases/latest) 下载 `w132d-flash.zip` 和 `SHA256SUMS`。核对文件摘要并解压刷写包后，按照[安装指南](docs/install.md)进入 USB 下载模式并执行刷写。
 
-刷写包附带 Linux amd64、Linux arm64 和 macOS arm64 的 rkdeveloptool，需要 Python 3.9+。刷写会替换系统和分区表，请先备份数据。
+刷写包包含适用于 Linux amd64、Linux arm64 和 macOS arm64 的 `rkdeveloptool`。运行刷写脚本需要 Python 3.9 或更高版本。刷写前请备份数据，该操作会替换系统和分区表。
 
 ## 更新
 
-如果设备的 APT 源还指向旧仓库，请先按 [APT 地址迁移](docs/upgrades.md#apt-地址迁移)更新配置。
+仍使用旧仓库地址的设备应先按 [APT 地址迁移](docs/upgrades.md#apt-地址迁移)更新配置。
 
-新安装系统默认使用签名的 **stable** APT 源：
+新安装的系统默认使用签名的 **stable** APT 源。执行以下命令安装更新。
 
 ```sh
 sudo apt update
@@ -22,9 +22,9 @@ sudo apt upgrade
 sudo reboot
 ```
 
-stable 提供完整镜像及配套软件包。experimental 跟随 main，需主动启用；切换和回退方法见[升级与通道](docs/upgrades.md)。
+stable 通道提供完整镜像及配套软件包。experimental 通道跟踪 `main` 分支，须显式启用。通道切换和版本回退方法见[升级与通道](docs/upgrades.md)。
 
-Linux、Armbian 和 U-Boot 自动跟踪上游正式版，排除 RC 和预览版。每次构建锁定具体提交；上游更新经过发布检查后进入 stable。
+自动化流程跟踪 Linux、Armbian 和 U-Boot 的上游正式版本。每次构建均锁定具体提交，通过发布检查的上游更新进入 stable 通道。
 
 ## 文档
 
@@ -44,7 +44,7 @@ Linux、Armbian 和 U-Boot 自动跟踪上游正式版，排除 RC 和预览版�
 | ------------------------------- | ----------------------------------------- |
 | `config/`                       | 上游快照、来源摘要、构建与布局参数        |
 | `userpatches/kernel/w132d/`     | Linux 板级补丁                            |
-| `userpatches/extensions/w132d/` | 本地驱动、设备树、binding 和 Armbian 扩展 |
+| `userpatches/extensions/w132d/` | 本地驱动、设备树、设备树绑定和 Armbian 扩展 |
 | `userpatches/u-boot/w132d/`     | U-Boot 板级补丁                           |
 | `userpatches/overlay/bsp-cli/`  | 板级配置、服务、运行工具及 APT 配置       |
 | `vendor/rkdeveloptool/`         | 刷写工具源码                              |
@@ -53,6 +53,6 @@ Linux、Armbian 和 U-Boot 自动跟踪上游正式版，排除 RC 和预览版�
 
 ## 许可与来源
 
-项目工具和脚本采用 [MIT](LICENSE)。内核、驱动、U-Boot、rkdeveloptool、libusb 和外部二进制分别遵循各自许可；项目许可证不覆盖这些组件。
+项目工具和脚本采用 [MIT 许可证](LICENSE)。内核、驱动、U-Boot、rkdeveloptool、libusb 和其他外部二进制文件分别遵循各自的许可证。
 
-驱动来源见 [SOURCES.json](userpatches/extensions/w132d/drivers/SOURCES.json)，刷写工具来源见 [SOURCE.json](vendor/rkdeveloptool/SOURCE.json)，固件和 rkbin 来源及摘要见 [config/sources.json](config/sources.json)。发布附带构建清单和对应源码。
+来源记录分别见[驱动](userpatches/extensions/w132d/drivers/SOURCES.json)、[刷写工具](vendor/rkdeveloptool/SOURCE.json)及[固件和 rkbin](config/sources.json)的配置文件。各版本随附构建清单和对应源码。

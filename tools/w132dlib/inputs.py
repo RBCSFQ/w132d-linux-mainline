@@ -191,12 +191,17 @@ def source_hashes():
 
 
 def maintained_digest(lock):
-    """Return a single signed-ready digest of all maintained inputs."""
+    """Hash build inputs while retaining documentation in the full lock."""
+    build_inputs = {
+        name: digest
+        for name, digest in lock.get("inputs", {}).items()
+        if not name.endswith(".md")
+    }
     digest = hashlib.sha256()
     digest.update(
         json.dumps(
             {
-                "inputs": lock.get("inputs", {}),
+                "inputs": build_inputs,
                 "blobs": lock.get("blobs", {}),
                 "debian": debian_release(lock),
             },
